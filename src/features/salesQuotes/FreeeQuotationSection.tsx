@@ -1,5 +1,5 @@
 import { alignSalesQuotePrices, recalculateSalesQuoteSettings, salesQuoteSettingsEqual } from './salesQuoteSettingsEqual'
-import { fillSalesQuotePurchaseAmounts, getPurchaseAmountSuggestions, getPurchaseAmountUpdate, purchaseAmountSourceLabels } from './salesQuotePurchaseAmounts'
+import { applyPurchaseAmount, fillSalesQuotePurchaseAmounts, getPurchaseAmountOptions, getPurchaseAmountUpdate, purchaseAmountSourceLabels } from './salesQuotePurchaseAmounts'
 import { salesQuoteLineLabel } from './salesQuotePreparation'
 import { useEffect, useMemo, useState } from 'react'
 import { Alert, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Link, MenuItem, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography } from '@mui/material'
@@ -8,7 +8,7 @@ import { httpsCallable } from 'firebase/functions'
 import { firestore, firebaseFunctions } from '../../firebase/firebase'
 import { calculateSalesUnitPrice, freeeDescription, hasUnsupportedFreeeDescription, buildQuotePreview, parseQuoteSettings, type QuotePreview, type QuotePrice, type QuoteSettings } from '../../../functions/src/salesQuoteModel'
 import type { SalesQuoteTranslationItem } from './salesQuoteTranslationRepository'
-import type { RfqItem } from '../rfqs/rfqItemRepository'
+import type { EcPurchaseCandidate, RfqItem } from '../rfqs/rfqItemRepository'
 import { FreeePartnerPicker, type SelectedFreeePartner } from './FreeePartnerPicker'
 import { subscribeRfq } from '../rfqs/rfqRepository'
 import type { DeliveryLocationSelection } from '../../../functions/src/deliveryLocationModel'
@@ -60,13 +60,13 @@ function Preview({ preview, memo }: { preview: QuotePreview; memo?: string }) {
   </Stack>
 }
 type DisplayItem = SalesQuoteTranslationItem & { manufacturerName: string }
-type PurchaseUpdate = { item: DisplayItem; before: QuotePrice; after: QuotePrice }
+type PurchaseUpdate = { item: DisplayItem; before: QuotePrice; after: QuotePrice; candidate?: EcPurchaseCandidate }
 function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: string; items: DisplayItem[]; rfqItems: RfqItem[]; saved: SavedQuote | null; deliveryLocation: DeliveryLocationSelection }) {
-  const purchaseSuggestions = useMemo(() => getPurchaseAmountSuggestions(rfqItems), [rfqItems])
+  const purchaseOptions = useMemo(() => getPurchaseAmountOptions(rfqItems), [rfqItems])
   const settingsForDraft = (quote: SavedQuote | null) => {
     const initial = defaults(items)
     const aligned = quote ? alignSalesQuotePrices(settingsForEditing(quote), initial) : initial
-    return fillSalesQuotePurchaseAmounts(aligned, purchaseSuggestions)
+    return fillSalesQuotePurchaseAmounts(aligned, purchaseOptions)
   }
   const [settings, setSettings] = useState<QuoteSettings>(() => settingsForDraft(saved))
   const currentSettings = { ...settings, ...deliveryLocation }
@@ -81,13 +81,18 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
   const stale = (saved?.revision ?? 0) !== baseRevision
   useEffect(() => {
     if (locked || stale) return
-    setSettings(previous => fillSalesQuotePurchaseAmounts(previous, purchaseSuggestions))
-  }, [locked, stale, purchaseSuggestions])
-  const latestPurchaseSuggestion = purchaseUpdate && purchaseSuggestions.get(purchaseUpdate.item.id)
+    setSettings(previous => fillSalesQuotePurchaseAmounts(previous, purchaseOptions))
+  }, [locked, stale, purchaseOptions])
+  const latestPurchaseOption = purchaseUpdate && purchaseOptions.get(purchaseUpdate.item.id)
+  const selectedCandidate = purchaseUpdate?.candidate
+  const sourceStillAvailable = selectedCandidate
+    ? latestPurchaseOption?.kind === 'multiple' && latestPurchaseOption.candidates.some(candidate =>
+      candidate.price === selectedCandidate.price && candidate.url === selectedCandidate.url && candidate.storeProductName === selectedCandidate.storeProductName)
+    : latestPurchaseOption?.kind === 'single'
+      && latestPurchaseOption.suggestion.purchaseAmount === purchaseUpdate?.after.purchaseAmount
+      && latestPurchaseOption.suggestion.purchaseAmountSource === purchaseUpdate?.after.purchaseAmountSource
   const purchaseUpdateCurrent = !!purchaseUpdate && !locked && !stale
-    && settings.prices.includes(purchaseUpdate.before)
-    && latestPurchaseSuggestion?.purchaseAmount === purchaseUpdate.after.purchaseAmount
-    && latestPurchaseSuggestion?.purchaseAmountSource === purchaseUpdate.after.purchaseAmountSource
+    && settings.prices.includes(purchaseUpdate.before) && sourceStillAvailable
   const validPurchaseUpdate = !!purchaseUpdate?.after.unitPrice && Number(purchaseUpdate.after.unitPrice) <= 1_000_000_000
   const needsDescriptionResave = !!saved?.preview.lines.some(line => hasUnsupportedFreeeDescription(line.description))
   const hasLegacyMemo = !!saved && usesLegacyMemo(saved)
@@ -162,7 +167,9 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
         <Typography variant="body2">販売単価＝（購入金額＋送料）÷（2−マージン）、100円単位で四捨五入。マージンは0より大きく2未満で入力してください。</Typography>
         <TableContainer><Table size="small"><TableHead><TableRow><TableCell>確定明細</TableCell><TableCell>数量</TableCell><TableCell>購入金額（円）</TableCell><TableCell>送料（円）</TableCell><TableCell>マージン</TableCell><TableCell>販売単価（円）</TableCell><TableCell>税率</TableCell></TableRow></TableHead><TableBody>{items.map(item => {
           const price = settings.prices.find(p => p.rfqItemId === item.id)
-          const nextPrice = price && getPurchaseAmountUpdate(price, purchaseSuggestions.get(item.id))
+          const option = purchaseOptions.get(item.id)
+          const nextPrice = price && option?.kind === 'single' && getPurchaseAmountUpdate(price, option.suggestion)
+          const candidates = option?.kind === 'multiple' ? option.candidates : []
           const changeCost = (change: Partial<Pick<QuotePrice, 'purchaseAmount' | 'purchaseAmountSource' | 'shippingFee' | 'margin'>>) => {
             changePrice(item.id, current => {
               const next = { ...current, ...change }
@@ -174,6 +181,24 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
             <TableCell>{item.quantity} {item.unit}</TableCell>
             <TableCell sx={{ minWidth: 148 }}>
               <TextField size="small" value={price?.purchaseAmount ?? ''} placeholder="未入力" onChange={e => changeCost({ purchaseAmount: e.target.value, purchaseAmountSource: 'manual' })} slotProps={{ htmlInput: { inputMode: 'numeric', 'aria-label': `明細${item.lineNo}の購入金額` } }} helperText={price && displayedPurchaseSource(price)} />
+              {price && candidates.length > 0 && <TextField
+                select size="small" fullWidth label="候補単価を選択" value="" disabled={busy || stale}
+                sx={{ mt: 1 }}
+                onChange={event => {
+                  if (!event.target.value) return
+                  const candidate = candidates[Number(event.target.value)]
+                  if (!candidate) return
+                  const after = applyPurchaseAmount(price, { purchaseAmount: String(candidate.price), purchaseAmountSource: 'ec' })
+                  setPurchaseUpdate({ item, before: price, after, candidate })
+                }}
+              >
+                {candidates.map((candidate, index) => <MenuItem key={index} value={String(index)} sx={{ whiteSpace: 'normal' }}>
+                  <Box sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                    <Typography>{yen(candidate.price)} ／ {candidate.storeProductName}</Typography>
+                    <Typography variant="caption" color="text.secondary">{candidate.url}</Typography>
+                  </Box>
+                </MenuItem>)}
+              </TextField>}
               {price && nextPrice && <Button size="small" aria-label={`明細${item.lineNo}の購入金額の変更を確認`} onClick={() => setPurchaseUpdate({ item, before: price, after: nextPrice })}>変更を確認</Button>}
             </TableCell>
             <TableCell><TextField size="small" value={price?.shippingFee ?? ''} placeholder="未記載" onChange={e => changeCost({ shippingFee: e.target.value })} slotProps={{ htmlInput: { inputMode: 'numeric', 'aria-label': `明細${item.lineNo}の送料` } }} /></TableCell>
@@ -198,6 +223,9 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
       {purchaseUpdate && <DialogContent>
         <Stack spacing={1}>
           <Typography>{salesQuoteLineLabel(purchaseUpdate.item)}</Typography>
+          {purchaseUpdate.candidate && <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
+            購入予定候補：{purchaseUpdate.candidate.storeProductName}
+          </Typography>}
           <Table size="small"><TableHead><TableRow><TableCell>項目</TableCell><TableCell>現在</TableCell><TableCell>反映後</TableCell></TableRow></TableHead>
             <TableBody>
               <TableRow><TableCell>購入金額</TableCell><TableCell>{displayedAmount(purchaseUpdate.before.purchaseAmount)}</TableCell><TableCell>{displayedAmount(purchaseUpdate.after.purchaseAmount)}</TableCell></TableRow>

@@ -1,5 +1,5 @@
 import { useRef, useState, type FormEvent } from 'react'
-import { Alert, Autocomplete, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, FormGroup, Link, MenuItem, Stack, TextField, Typography } from '@mui/material'
+import { Alert, Autocomplete, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, FormControlLabel, FormGroup, Link, MenuItem, Stack, TextField, Typography } from '@mui/material'
 import { createRfqItem, updateRfqItem, type EcPurchaseCandidate, type RfqItem, type RfqItemInput, type RfqItemProduct } from './rfqItemRepository'
 import { RFQ_ITEM_STATUSES, localDateInput, rfqItemSchema, rfqItemStatusLabels, rfqItemStatusAfterRakutenSearch } from './rfqItemSchema'
 import { rfqError } from './rfqError'
@@ -29,6 +29,7 @@ export function RfqItemDialog({ rfqId, item, products, onClose, onSaved }: { rfq
   const [searching, setSearching] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [pendingSave, setPendingSave] = useState<RfqItemInput | null>(null)
   const submitting = useRef(false)
   const selectedProduct = products.find(product => product.id === input.productId) ?? null
   function chooseProduct(product: RfqItemProduct | null) {
@@ -74,22 +75,32 @@ export function RfqItemDialog({ rfqId, item, products, onClose, onSaved }: { rfq
       submitting.current = false; setBusy(false); setSearching(false)
     }
   }
-  async function save(event: FormEvent<HTMLFormElement>) {
+  function requestSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (submitting.current) return
+    if (submitting.current || pendingSave) return
     const result = rfqItemSchema.safeParse({ ...input, quantity: quantityText, supplierResponseUnitPrice: supplierResponseUnitPriceText.trim() === '' ? null : supplierResponseUnitPriceText, status: ecPurchaseCandidates.some(candidate => candidate.purchasePlanned) ? 'quoted' : input.status, ecPurchaseCandidates: ecPurchaseCandidates.filter(candidate => candidate.storeProductName || candidate.url || candidate.price) })
     if (!result.success) { setError(result.error.issues[0].message); return }
+    setError(null)
+    if (result.data.ecPurchaseCandidates.filter(candidate => candidate.purchasePlanned).length > 1) {
+      setPendingSave(result.data)
+      return
+    }
+    void save(result.data)
+  }
+  async function save(values: RfqItemInput) {
+    if (submitting.current) return
     submitting.current = true; setBusy(true); setError(null)
+    setPendingSave(null)
     try {
-      if (item) await updateRfqItem(rfqId, item.id, result.data)
-      else await createRfqItem(rfqId, result.data)
+      if (item) await updateRfqItem(rfqId, item.id, values)
+      else await createRfqItem(rfqId, values)
       onSaved(item ? '品目を更新しました。' : '品目を追加しました。')
     } catch (cause: unknown) { setError(rfqError(cause)) }
     finally { submitting.current = false; setBusy(false) }
   }
   return <>
   <Dialog open onClose={busy ? undefined : onClose} fullWidth maxWidth="sm">
-    <Box component="form" onSubmit={event => void save(event)}>
+    <Box component="form" onSubmit={requestSave}>
       <DialogTitle>{item ? 'RFQ品目を編集' : 'RFQ品目を追加'}</DialogTitle>
       <DialogContent><Stack spacing={2} sx={{ pt: 1 }}>
         {error && <Alert severity="error">{error}</Alert>}
@@ -116,6 +127,18 @@ export function RfqItemDialog({ rfqId, item, products, onClose, onSaved }: { rfq
       </Stack></DialogContent>
       <DialogActions><Button onClick={onClose} disabled={busy}>キャンセル</Button><Button type="submit" variant="contained" disabled={busy}>{busy && !searching ? '保存中…' : '保存'}</Button></DialogActions>
     </Box>
+  </Dialog>
+  <Dialog open={!!pendingSave} onClose={() => setPendingSave(null)} role="alertdialog" aria-labelledby="multiple-purchase-title" aria-describedby="multiple-purchase-description">
+    <DialogTitle id="multiple-purchase-title">購入予定候補を複数保存しますか？</DialogTitle>
+    <DialogContent>
+      <DialogContentText id="multiple-purchase-description">
+        購入予定候補が{pendingSave?.ecPurchaseCandidates.filter(candidate => candidate.purchasePlanned).length}件選択されています。OKを押すと選択した候補をすべて保存します。販売見積の購入金額欄で、使用する候補の単価を1件選べます。
+      </DialogContentText>
+    </DialogContent>
+    <DialogActions>
+      <Button autoFocus onClick={() => setPendingSave(null)}>キャンセル</Button>
+      <Button variant="contained" onClick={() => { if (pendingSave) void save(pendingSave) }}>OK</Button>
+    </DialogActions>
   </Dialog>
   {rakutenSearchOpen && <RakutenSearchDialog initialKeyword={`${input.manufacturerName.trim()} ${input.partNumber.trim()}`} close={() => setRakutenSearchOpen(false)} selectTopResults={results => addRakutenCandidates(results)} />}
   </>

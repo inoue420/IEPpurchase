@@ -16,7 +16,11 @@ export function rfqItemStatusAfterRakutenSearch(status: RfqItemStatus, hasMatche
 export const ecPurchaseCandidateSchema = z.object({
   storeProductName: z.string().trim().min(1, 'ストア掲載商品名を入力してください。').max(500, 'ストア掲載商品名は500文字以内で入力してください。'),
   url: z.string().trim().url('URLを正しく入力してください。').max(2000, 'URLは2000文字以内で入力してください。'),
-  price: z.coerce.number().int('価格は整数で入力してください。').min(0, '価格は0円以上で入力してください。').max(1_000_000_000, '価格が大きすぎます。'),
+  price: z.union([z.number(), z.string().trim().regex(/^\d+$/, '価格は整数で入力してください。').transform(Number)])
+    .pipe(z.number().int('価格は整数で入力してください。').min(0, '価格は0円以上で入力してください。').max(1_000_000_000, '価格が大きすぎます。')),
+  shippingFee: z.union([z.number(), z.string().trim().regex(/^\d+$/, '送料は整数で入力してください。').transform(Number)])
+    .pipe(z.number().int('送料は整数で入力してください。').min(0, '送料は0円以上で入力してください。').max(1_000_000_000, '送料が大きすぎます。')).optional(),
+  comment: z.string().trim().max(500, 'コメントは500文字以内で入力してください。').optional(),
   purchasePlanned: z.boolean().default(false),
 })
 

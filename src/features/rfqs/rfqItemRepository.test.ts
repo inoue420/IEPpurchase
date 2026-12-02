@@ -79,10 +79,11 @@ describe('RFQ品目保存', () => {
     expect(mock.update).toHaveBeenLastCalledWith('rfqs/rfq-a/items/item-a', { archivedAt: null, updatedAt: 'server-time' })
   })
   it('一括検索の候補は既存候補を残して空き枠だけに追加する', async () => {
-    mock.get.mockResolvedValue({ exists: () => true, data: () => ({ archivedAt: null, status: 'pending', ecPurchaseCandidates: [{ storeProductName: '既存', url: 'https://example.test/existing', price: 100, purchasePlanned: true }] }) })
+    const existing = { storeProductName: '既存', url: 'https://example.test/existing', price: 100, shippingFee: 0, comment: '送料無料', purchasePlanned: true }
+    mock.get.mockResolvedValue({ exists: () => true, data: () => ({ archivedAt: null, status: 'pending', ecPurchaseCandidates: [existing] }) })
     const added = await appendRfqItemEcPurchaseCandidates('rfq-a', 'item-a', [{ storeProductName: '新規', url: 'https://example.test/new', price: 200, purchasePlanned: false }, { storeProductName: '重複', url: 'https://example.test/existing', price: 100, purchasePlanned: false }])
     expect(added).toBe(1)
-    expect(mock.update).toHaveBeenCalledWith('rfqs/rfq-a/items/item-a', { ecPurchaseCandidates: [{ storeProductName: '既存', url: 'https://example.test/existing', price: 100, purchasePlanned: true }, { storeProductName: '新規', url: 'https://example.test/new', price: 200, purchasePlanned: false }], status: 'quoted', updatedAt: 'server-time' })
+    expect(mock.update).toHaveBeenCalledWith('rfqs/rfq-a/items/item-a', { ecPurchaseCandidates: [existing, { storeProductName: '新規', url: 'https://example.test/new', price: 200, purchasePlanned: false }], status: 'quoted', updatedAt: 'server-time' })
   })
   it('一致候補を掲載済みとして同時に保存する', async () => {
     mock.get.mockResolvedValue({ exists: () => true, data: () => ({ archivedAt: null, status: 'pending', manufacturerName: 'メーカー', partNumber: 'A-1', ecPurchaseCandidates: [] }) })

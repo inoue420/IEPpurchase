@@ -2,10 +2,18 @@
 import { deliveryLocationName } from './deliveryLocationModel'
 export type Fraction = 'omit' | 'round' | 'round_up'
 export type PurchaseAmountSource = 'ec' | 'supplier' | 'manual'
+export interface QuotePurchaseCandidate {
+  storeProductName: string
+  url: string
+  price: number
+  shippingFee?: number
+  comment?: string
+}
 export interface QuotePrice {
   rfqItemId: string; purchaseAmount: string; shippingFee: string; margin: string
   unitPrice: string; taxRate: 0 | 8 | 10; reducedTaxRate: boolean
   purchaseAmountSource?: PurchaseAmountSource
+  purchaseCandidates?: QuotePurchaseCandidate[]
 }
 export interface QuoteSettings {
   deliveryLocationId?: string; deliveryLocationName?: string
@@ -53,15 +61,56 @@ function optionalMoney(value: unknown, label: string): string {
   if (typeof value !== 'string' || !/^\d{1,10}$/.test(value) || Number(value) > 1_000_000_000) throw new Error(`${label}は0〜10億円の整数で入力してください。`)
   return value
 }
+function marginDivisor(margin: string): number {
+  const marginValue = Number(margin)
+  if (!/^\d+(\.\d{1,3})?$/.test(margin) || marginValue <= 0 || marginValue >= 2) return 0
+  return 2000 - Math.round(marginValue * 1000)
+}
 export function calculateSalesUnitPrice(purchaseAmount: string, shippingFee: string, margin: string): string {
   if (!purchaseAmount) return ''
-  const purchase = Number(purchaseAmount), shipping = shippingFee === '' ? 0 : Number(shippingFee), marginValue = Number(margin)
+  const purchase = Number(purchaseAmount), shipping = shippingFee === '' ? 0 : Number(shippingFee)
   if (!/^\d{1,10}$/.test(purchaseAmount) || purchase > 1_000_000_000) return ''
   if (shippingFee !== '' && (!/^\d{1,10}$/.test(shippingFee) || shipping > 1_000_000_000)) return ''
-  if (!/^\d+(\.\d{1,3})?$/.test(margin) || marginValue <= 0 || marginValue >= 2) return ''
   // Use integer thousandths so decimal subtraction does not shift rounding ties.
-  const divisor = 2000 - Math.round(marginValue * 1000)
+  const divisor = marginDivisor(margin)
+  if (!divisor) return ''
   return String(Math.round(((purchase + shipping) * 1000) / (divisor * 100)) * 100)
+}
+
+function quoteQuantityIsValid(quantity: number): boolean {
+  return quantity > 0 && quantity <= 99_999_999.999 && /^\d+(\.\d{1,3})?$/.test(String(quantity))
+}
+
+export function calculateQuoteUnitPrice(price: QuotePrice, quantity: number): string {
+  const candidates = price.purchaseCandidates
+  if (!candidates?.length) return calculateSalesUnitPrice(price.purchaseAmount, price.shippingFee, price.margin)
+  const divisor = marginDivisor(price.margin)
+  if (!divisor || !quoteQuantityIsValid(quantity)) return ''
+  const quantityMillis = millis(String(quantity))
+  // Apply the margin to the average order total divided by quantity, without rounding either intermediate value.
+  const totalMillis = candidates.reduce((sum, candidate) =>
+    sum + BigInt(candidate.price) * quantityMillis + BigInt(candidate.shippingFee ?? 0) * 1000n, 0n)
+  const denominator = BigInt(candidates.length) * quantityMillis * BigInt(divisor) * 100n
+  return String(divide(totalMillis * 1000n, denominator, 'round') * 100n)
+}
+
+function candidateMoney(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 1_000_000_000) throw new Error(`${label}は0〜10億円の整数で入力してください。`)
+  return value
+}
+
+function parsePurchaseCandidates(value: unknown): QuotePurchaseCandidate[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 10) throw new Error('購入予定候補は1〜10件で指定してください。')
+  return value.map(entry => {
+    const candidate = record(entry)
+    return {
+      storeProductName: text(candidate.storeProductName, 'ストア掲載商品名', 500),
+      url: text(candidate.url, '商品URL', 2000),
+      price: candidateMoney(candidate.price, '候補単価'),
+      ...(candidate.shippingFee === undefined ? {} : { shippingFee: candidateMoney(candidate.shippingFee, '候補送料') }),
+      ...(candidate.comment === undefined ? {} : { comment: text(candidate.comment, 'コメント', 500, false) }),
+    }
+  })
 }
 export function parseQuoteSettings(value: unknown): QuoteSettings {
   const d = record(value)
@@ -80,14 +129,19 @@ export function parseQuoteSettings(value: unknown): QuoteSettings {
     const purchaseAmount = optionalMoney(p.purchaseAmount, '購入金額')
     const purchaseAmountSource = p.purchaseAmountSource === undefined ? undefined : choice(p.purchaseAmountSource, ['ec', 'supplier', 'manual'] as const, '購入金額の出所')
     const shippingFee = optionalMoney(p.shippingFee, '送料')
+    const purchaseCandidates = p.purchaseCandidates === undefined ? undefined : parsePurchaseCandidates(p.purchaseCandidates)
+    if (purchaseCandidates && (purchaseAmountSource !== 'ec' || purchaseAmount || shippingFee)) throw new Error('購入予定候補を反映した明細の価格は、候補の単価と送料から計算してください。')
     const margin = p.margin === undefined ? '1.2' : text(p.margin, 'マージン', 8)
-    if (!/^\d+(\.\d{1,3})?$/.test(margin) || Number(margin) <= 0 || Number(margin) >= 2) throw new Error('マージンは0より大きく2未満、小数3桁以内で入力してください。')
+    if (!marginDivisor(margin)) throw new Error('マージンは0より大きく2未満、小数3桁以内で入力してください。')
     const unitPrice = text(p.unitPrice, '販売単価', 14)
     if (!/^\d{1,10}(\.\d{1,3})?$/.test(unitPrice) || Number(unitPrice) > 1_000_000_000) throw new Error('販売単価は0〜10億円、小数3桁以内で入力してください。')
     if (purchaseAmount && calculateSalesUnitPrice(purchaseAmount, shippingFee, margin) !== unitPrice) throw new Error('販売単価は（購入金額＋送料）÷（2−マージン）を100円単位に丸めた金額と一致させてください。')
     const taxRate = choice(p.taxRate, [0, 8, 10] as const, '税率')
     if (typeof p.reducedTaxRate !== 'boolean' || (p.reducedTaxRate && taxRate !== 8)) throw new Error('軽減税率は8%のみ指定できます。')
-    return { rfqItemId: text(p.rfqItemId, '品目ID', 128), purchaseAmount, shippingFee, margin, unitPrice, taxRate, reducedTaxRate: p.reducedTaxRate, ...(purchaseAmount && purchaseAmountSource ? { purchaseAmountSource } : {}) }
+    return { rfqItemId: text(p.rfqItemId, '品目ID', 128), purchaseAmount, shippingFee, margin, unitPrice, taxRate, reducedTaxRate: p.reducedTaxRate,
+      ...((purchaseAmount || purchaseCandidates) && purchaseAmountSource ? { purchaseAmountSource } : {}),
+      ...(purchaseCandidates ? { purchaseCandidates } : {}),
+    }
   })
   if (new Set(prices.map(p => p.rfqItemId)).size !== prices.length) throw new Error('明細が重複しています。')
   if (typeof d.translationsReviewed !== 'boolean') throw new Error('翻訳確認の指定が不正です。')
@@ -122,15 +176,17 @@ export function buildQuotePreview(settings: QuoteSettings, source: ConfirmedLine
   const warnings: string[] = []
   const groups = new Map<string, { amount: bigint; rate: number }>()
   const lines = [...source].sort((a, b) => a.lineNo - b.lineNo).map(s => {
-    const price = settings.prices.find(p => p.rfqItemId === s.rfqItemId)
-    if (!price) throw new Error('確定明細に対応する販売単価がありません。')
+    const settingsPrice = settings.prices.find(p => p.rfqItemId === s.rfqItemId)
+    if (!settingsPrice) throw new Error('確定明細に対応する販売単価がありません。')
+    const { purchaseCandidates, ...price } = settingsPrice
     text(s.outputDescription, `明細${s.lineNo}の確定出力文`, 5000)
     text(s.manufacturerName ?? '', 'メーカー名', 500, false); text(s.partNumber, '品番', 200, false); text(s.unit, '単位', 255)
     const description = freeeDescription(s.manufacturerName ?? '', s.partNumber, s.outputDescription)
     if (hasUnsupportedFreeeDescription(description)) throw new Error(`明細${s.lineNo}：摘要に送信できない制御文字があります。品番・確定出力文を確認してください。`)
     if ([...description].length > 255) throw new Error(`明細${s.lineNo}：品番・区切りスペースを含めるとfreeeの摘要上限255文字を超えます（${[...description].length}文字）。翻訳明細の新しい版が必要です。`)
     if (!s.translatedDescription.trim() || /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u.test(s.outputDescription)) warnings.push(`明細${s.lineNo}：登録英訳が未入力、または出力文に日本語が含まれています。`)
-    if (!Number.isFinite(s.quantity) || s.quantity <= 0 || s.quantity > 99_999_999.999 || !/^\d+(\.\d{1,3})?$/.test(String(s.quantity))) throw new Error(`明細${s.lineNo}：freeeへ送信できる数量は小数3桁以内、99999999.999以下です。`)
+    if (!quoteQuantityIsValid(s.quantity)) throw new Error(`明細${s.lineNo}：freeeへ送信できる数量は小数3桁以内、99999999.999以下です。`)
+    if (purchaseCandidates && calculateQuoteUnitPrice(settingsPrice, s.quantity) !== price.unitPrice) throw new Error(`明細${s.lineNo}：販売単価を購入予定候補の平均原価から計算してください。`)
     const amount = divide(millis(String(s.quantity)) * millis(price.unitPrice), 1_000_000n, settings.lineAmountFraction)
     const key = `${price.taxRate}:${price.reducedTaxRate}`
     const group = groups.get(key) ?? { amount: 0n, rate: price.taxRate }

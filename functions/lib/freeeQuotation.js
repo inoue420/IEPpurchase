@@ -209,7 +209,7 @@ exports.saveSalesQuotePricing = (0, https_1.onCall)(options, async (request) => 
             editing: false, operation: previous?.updateTarget ? 'update' : 'create', updateTarget: previous?.updateTarget ?? null,
             previousResult: previous?.previousResult ?? null, lastSentRevision: previous?.lastSentRevision ?? 0, customerPresented: previous?.customerPresented ?? false };
         if (Buffer.byteLength(JSON.stringify(saved), 'utf8') > 750_000)
-            throw new https_1.HttpsError('invalid-argument', '保存する原文・翻訳文が大きすぎます。見積を分けてください。');
+            throw new https_1.HttpsError('invalid-argument', '原文・翻訳文・購入予定候補などの保存データが大きすぎます。見積を分けてください。');
         transaction.set(ref, { ...saved, createdAt: current.get('createdAt') ?? firestore_1.FieldValue.serverTimestamp(), updatedAt: firestore_1.FieldValue.serverTimestamp(), updatedBy: userId });
         transaction.create(ref.collection('revisions').doc(String(revision)), { ...saved, ...eventData(userId, 'saved', revision) });
         transaction.create(ref.collection('events').doc(), eventData(userId, 'saved', revision));

@@ -375,6 +375,23 @@ describe('freee quotation transaction and authorization integration', () => {
     await db.doc('salesQuotes/rfq/items/item').update({ confirmedAt: Timestamp.now() })
     await expect(run(saveSalesQuotePricing, { expectedRevision: 0, settings: { ...settings, prices: [{ ...settings.prices[0], rfqItemId: 'other' }] } })).rejects.toMatchObject({ code: 'failed-precondition' })
   })
+  it('saves EC candidate shipping and comments with the pricing revision and validates the average against the confirmed quantity', async () => {
+    const purchaseCandidates = [
+      { storeProductName: 'Shop A', url: 'https://example.test/a', price: 1000, shippingFee: 400, comment: '翌日発送' },
+      { storeProductName: 'Shop B', url: 'https://example.test/b', price: 2000, shippingFee: 0 },
+    ]
+    const price = { ...settings.prices[0], purchaseAmountSource: 'ec', purchaseCandidates, unitPrice: '2000' }
+    // Confirmed quantity is 2. Average order total is 3200 JPY and selling price is 2000 JPY/unit.
+    await expect(run(saveSalesQuotePricing, { expectedRevision: 0, settings: { ...settings, prices: [{ ...price, unitPrice: '1900' }] } }))
+      .rejects.toMatchObject({ code: 'failed-precondition' })
+    const saved = await run(saveSalesQuotePricing, { expectedRevision: 0, settings: { ...settings, prices: [price] } })
+    expect(saved.preview).toMatchObject({ subtotal: 4000, tax: 400, total: 4400 })
+    expect((await ref().collection('revisions').doc('1').get()).get('preview.settings.prices')).toEqual([price])
+    expect(saved.payload.lines).toHaveLength(1)
+    expect(saved.payload.lines[0]).toMatchObject({ quantity: 2, unit_price: '2000' })
+    expect(saved.payload.lines[0]).not.toHaveProperty('purchaseCandidates')
+    expect(fetch).not.toHaveBeenCalled()
+  })
   it('permits only one POST when two users send the same revision concurrently', async () => {
     const saved = await save()
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(successfulResponse(saved)))))

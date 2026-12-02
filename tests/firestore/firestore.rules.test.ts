@@ -289,7 +289,11 @@ describe('RFQ items', () => {
   it('allows up to 10 EC purchase candidates and rejects an 11th', async () => {
     const ref = doc(dbFor('member'), 'rfqs/existing/items/existing')
     const candidate = (index: number) => ({ storeProductName: `商品 ${index}`, url: `https://example.test/items/${index}`, price: index, purchasePlanned: false })
-    await assertSucceeds(updateDoc(ref, { ecPurchaseCandidates: Array.from({ length: 10 }, (_, index) => candidate(index)), updatedAt: serverTimestamp() }))
+    const candidates = Array.from({ length: 10 }, (_, index) => candidate(index))
+    const planned = { ...candidates[0], purchasePlanned: true, shippingFee: 0, comment: '送料無料' }
+    candidates[0] = planned
+    await assertSucceeds(updateDoc(ref, { ecPurchaseCandidates: candidates, updatedAt: serverTimestamp() }))
+    expect((await getDoc(ref)).get('ecPurchaseCandidates')).toEqual(candidates)
     await assertFails(updateDoc(ref, { ecPurchaseCandidates: Array.from({ length: 11 }, (_, index) => candidate(index)), updatedAt: serverTimestamp() }))
   })
   it.each(['candidates_listed', 'no_search_results'])('allows authenticated search result status, then quotation status: %s', async status => {

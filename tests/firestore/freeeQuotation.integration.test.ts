@@ -392,6 +392,33 @@ describe('freee quotation transaction and authorization integration', () => {
     expect(saved.payload.lines[0]).not.toHaveProperty('purchaseCandidates')
     expect(fetch).not.toHaveBeenCalled()
   })
+  it('saves quantity-weighted shipping with the margin multiplier when allocations match the quote', async () => {
+    await save()
+    const previous = (await ref().collection('revisions').doc('1').get()).data()
+    const purchaseCandidates = [
+      { storeProductName: 'Shop A', url: 'https://example.test/a', price: 1000, shippingFee: 400, purchaseQuantity: '0.5' },
+      { storeProductName: 'Shop B', url: 'https://example.test/b', price: 2000, shippingFee: 0, purchaseQuantity: '1.5' },
+      { storeProductName: 'Shop C', url: 'https://example.test/c', price: 100, shippingFee: 1000, purchaseQuantity: '0' },
+    ]
+    const price = { ...settings.prices[0], purchaseAmountSource: 'ec', purchasePricingMethod: 'weighted', purchaseCandidates, unitPrice: '2200' }
+    const savePrice = (value: typeof price) => run(saveSalesQuotePricing, { expectedRevision: 1, settings: { ...settings, prices: [value] } })
+    for (const purchaseQuantity of ['0', '2']) {
+      await expect(savePrice({ ...price, purchaseCandidates: [
+        purchaseCandidates[0], { ...purchaseCandidates[1], purchaseQuantity }, purchaseCandidates[2],
+      ] })).rejects.toMatchObject({ code: 'failed-precondition', message: expect.stringContaining('購入数量の合計') })
+    }
+    await expect(savePrice({ ...price, purchaseCandidates: [
+      { ...purchaseCandidates[0], purchaseQuantity: '0.0001' }, ...purchaseCandidates.slice(1),
+    ] })).rejects.toMatchObject({ code: 'invalid-argument' })
+    await expect(savePrice({ ...price, unitPrice: '2400' })).rejects.toMatchObject({ code: 'failed-precondition' })
+    const saved = await savePrice(price)
+    expect(saved.preview).toMatchObject({ subtotal: 4400, tax: 440, total: 4840 })
+    expect((await ref().collection('revisions').doc('2').get()).get('preview.settings.prices')).toEqual([price])
+    expect((await ref().collection('revisions').doc('1').get()).data()).toEqual(previous)
+    expect(saved.payload.lines[0]).toMatchObject({ quantity: 2, unit_price: '2200' })
+    expect(saved.payload.lines[0]).not.toHaveProperty('purchaseCandidates')
+    expect(fetch).not.toHaveBeenCalled()
+  })
   it('permits only one POST when two users send the same revision concurrently', async () => {
     const saved = await save()
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(successfulResponse(saved)))))

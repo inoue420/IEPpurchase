@@ -41,9 +41,35 @@ export function purchaseCandidatesEqual(a: QuotePurchaseCandidate[], b: QuotePur
 
 function applyPurchaseAmount(price: QuotePrice, suggestion: PurchaseAmountSuggestion, quantity: number): QuotePrice {
   const next: QuotePrice = suggestion.purchaseCandidates
-    ? { ...price, purchaseAmount: '', shippingFee: '', purchaseAmountSource: 'ec', purchaseCandidates: suggestion.purchaseCandidates }
+    ? { ...price, purchaseAmount: '', shippingFee: '', purchaseAmountSource: 'ec',
+      purchaseCandidates: allocateCandidateQuantities(suggestion.purchaseCandidates, price.purchaseCandidates ?? [], quantity),
+      purchasePricingMethod: 'weighted' }
     : { ...price, purchaseAmount: suggestion.purchaseAmount, purchaseAmountSource: 'supplier' }
-  if (!suggestion.purchaseCandidates) delete next.purchaseCandidates
+  if (!suggestion.purchaseCandidates) {
+    delete next.purchaseCandidates
+    delete next.purchasePricingMethod
+  }
+  return { ...next, unitPrice: calculateQuoteUnitPrice(next, quantity) }
+}
+
+function allocateCandidateQuantities(candidates: QuotePurchaseCandidate[], previous: QuotePurchaseCandidate[], quantity: number): QuotePurchaseCandidate[] {
+  if (!previous.some(candidate => candidate.purchaseQuantity !== undefined)) {
+    return candidates.map(candidate => ({ ...candidate, purchaseQuantity: candidates.length === 1 ? String(quantity) : '' }))
+  }
+  return candidates.map(candidate => {
+    const matches = previous.filter(value => value.url === candidate.url)
+    const unique = matches.length === 1 && candidates.filter(value => value.url === candidate.url).length === 1
+    return { ...candidate, purchaseQuantity: unique ? matches[0].purchaseQuantity ?? '' : '' }
+  })
+}
+
+export function changePurchaseCandidateQuantity(price: QuotePrice, index: number, value: string, quantity: number): QuotePrice {
+  if (!price.purchaseCandidates?.[index]) return price
+  const purchaseCandidates = price.purchaseCandidates.map((candidate, candidateIndex) => ({
+    ...candidate,
+    purchaseQuantity: candidateIndex === index ? value : candidate.purchaseQuantity ?? '',
+  }))
+  const next: QuotePrice = { ...price, purchaseCandidates, purchasePricingMethod: 'weighted' }
   return { ...next, unitPrice: calculateQuoteUnitPrice(next, quantity) }
 }
 
@@ -63,8 +89,11 @@ export function fillSalesQuotePurchaseAmounts(
     const quantity = items.find(item => item.id === price.rfqItemId)?.quantity
     if (quantity === undefined) return price
     if (price.purchaseCandidates) {
-      const unitPrice = calculateQuoteUnitPrice(price, quantity)
-      return unitPrice === price.unitPrice ? price : { ...price, unitPrice }
+      const updated: QuotePrice = !price.purchasePricingMethod && price.purchaseCandidates.some(candidate => candidate.purchaseQuantity !== undefined)
+        ? { ...price, purchasePricingMethod: 'weighted' }
+        : price
+      const unitPrice = calculateQuoteUnitPrice(updated, quantity)
+      return updated === price && unitPrice === price.unitPrice ? price : { ...updated, unitPrice }
     }
     if (price.purchaseAmount || price.unitPrice || price.purchaseAmountSource) return price
     const suggestion = options.get(price.rfqItemId)

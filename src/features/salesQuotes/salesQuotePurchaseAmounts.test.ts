@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { buildQuotePreview, parseQuoteSettings, toFreeePayload, type QuotePrice, type QuoteSettings } from '../../../functions/src/salesQuoteModel'
+import { buildQuotePreview, getQuotePurchaseCosts, parseQuoteSettings, toFreeePayload, type QuotePrice, type QuoteSettings } from '../../../functions/src/salesQuoteModel'
 import type { EcPurchaseCandidate } from '../rfqs/rfqItemRepository'
-import { fillSalesQuotePurchaseAmounts, getPurchaseAmountOptions, getPurchaseAmountUpdate } from './salesQuotePurchaseAmounts'
+import { changePurchaseCandidateQuantity, fillSalesQuotePurchaseAmounts, getPurchaseAmountOptions, getPurchaseAmountUpdate } from './salesQuotePurchaseAmounts'
 
 const blankPrice: QuotePrice = { rfqItemId: 'a', purchaseAmount: '', shippingFee: '', margin: '1.2', unitPrice: '', taxRate: 10, reducedTaxRate: false }
 const settings: QuoteSettings = {
@@ -36,40 +36,89 @@ describe('販売見積の購入金額', () => {
     expect(payload.lines[0]).not.toHaveProperty('purchaseAmountSource')
   })
 
-  it('購入予定のEC候補が1件なら送料を1注文分足し、仕入先回答と未選択候補は使わない', () => {
+  it('購入予定のEC候補が1件なら単価と単位あたりの送料にマージンを掛ける', () => {
     const planned = { ...candidate(2000, true), shippingFee: 300, comment: '翌日発送' }
     const options = getPurchaseAmountOptions([{ ...sourceItem, ecPurchaseCandidates: [planned, candidate(500, false)] }])
     const result = fillSalesQuotePurchaseAmounts(settings, options, confirmedItems)
-    expect(result.prices[0]).toMatchObject({ purchaseAmountSource: 'ec', unitPrice: '2600', purchaseCandidates: [
-      { price: 2000, shippingFee: 300, comment: '翌日発送' },
+    expect(result.prices[0]).toMatchObject({ purchaseAmountSource: 'ec', purchasePricingMethod: 'weighted', unitPrice: '2800', purchaseCandidates: [
+      { price: 2000, shippingFee: 300, comment: '翌日発送', purchaseQuantity: '5' },
     ] })
   })
 
-  it('各店の合計を平均し、数量で割ってから販売単価に換算する', () => {
-    const first = { ...candidate(1000, true), shippingFee: 200, comment: 'A店' }
-    const second = { ...candidate(2000, true), url: 'https://other.example.test/item', comment: 'B店' }
+  it('複数候補の初期数量は空欄で、入力した数量と送料で販売単価を算出する', () => {
+    const first = { ...candidate(1000, true), shippingFee: 350, comment: 'A店' }
+    const second = { ...candidate(2000, true), shippingFee: 200, url: 'https://other.example.test/item', comment: 'B店' }
     const options = getPurchaseAmountOptions([{ ...sourceItem, ecPurchaseCandidates: [first, second, candidate(500, false)] }])
     const result = fillSalesQuotePurchaseAmounts(settings, options, confirmedItems)
-    const preview = buildQuotePreview(parseQuoteSettings(result), [confirmedLine])
-    // (1000 × 5 + 200 + 2000 × 5) ÷ 2 ÷ 5 ÷ 0.8 = 1900
-    expect(preview.settings.prices[0]).toMatchObject({ purchaseAmountSource: 'ec', unitPrice: '1900', purchaseCandidates: [
-      { price: 1000, shippingFee: 200, comment: 'A店' }, { price: 2000, comment: 'B店' },
+    const initial = result.prices[0]
+    expect(initial).toMatchObject({ unitPrice: '', purchaseCandidates: [{ purchaseQuantity: '' }, { purchaseQuantity: '' }] })
+    const partial = changePurchaseCandidateQuantity(initial, 0, '2', 5)
+    expect(partial.unitPrice).toBe('')
+    expect(changePurchaseCandidateQuantity(partial, 1, '4', 5).unitPrice).toBe('')
+    const allocated = changePurchaseCandidateQuantity(partial, 1, '3', 5)
+    const preview = buildQuotePreview(parseQuoteSettings({ ...result, prices: [allocated] }), [confirmedLine])
+    // [(1000 + 350) × 2 + (2000 + 200) × 3] × 1.2 ÷ 5 = 2232, rounded to 2200.
+    const costs = getQuotePurchaseCosts(allocated, 5)!
+    expect(costs.shippingMillis / costs.quantityMillis).toBe(260n)
+    expect(preview.settings.prices[0]).toMatchObject({ purchaseAmountSource: 'ec', purchasePricingMethod: 'weighted', unitPrice: '2200', purchaseCandidates: [
+      { price: 1000, shippingFee: 350, comment: 'A店', purchaseQuantity: '2' },
+      { price: 2000, shippingFee: 200, comment: 'B店', purchaseQuantity: '3' },
     ] })
-    expect(preview.lines[0].amount).toBe(9500)
+    expect(preview.lines[0].amount).toBe(11000)
     expect(toFreeePayload(preview, 1, 'Quote').lines[0]).not.toHaveProperty('purchaseCandidates')
-    expect(() => buildQuotePreview(parseQuoteSettings({ ...result, prices: [{ ...result.prices[0], unitPrice: '2000' }] }), [confirmedLine]))
-      .toThrow('候補の平均原価')
+    expect(() => buildQuotePreview(parseQuoteSettings({ ...result, prices: [{ ...allocated, unitPrice: '2100' }] }), [confirmedLine]))
+      .toThrow('購入予定候補の原価')
+    const reordered = getPurchaseAmountOptions([{ ...sourceItem, ecPurchaseCandidates: [second, { ...first, shippingFee: 0 }] }])
+    expect(getPurchaseAmountUpdate(allocated, reordered.get('a'), 5)?.purchaseCandidates).toMatchObject([
+      { url: second.url, purchaseQuantity: '3' }, { url: first.url, shippingFee: 0, purchaseQuantity: '2' },
+    ])
   })
 
-  it('同額の候補を個別に保ち、小数数量の原価を丸めずに計算する', () => {
-    const first = { ...candidate(0, true), shippingFee: 20 }
-    const second = { ...first, shippingFee: 0, url: 'https://other.example.test/item' }
+  it('小数数量を正確に合計し、購入しない候補の送料を除く', () => {
+    const first = { ...candidate(0, true), shippingFee: 125 }
+    const second = { ...first, shippingFee: 80, url: 'https://other.example.test/item' }
     const options = getPurchaseAmountOptions([{ ...sourceItem, ecPurchaseCandidates: [first, second] }])
-    const result = fillSalesQuotePurchaseAmounts(settings, options, [{ id: 'a', quantity: 0.25 }])
-    expect(result.prices[0]).toMatchObject({ unitPrice: '100', purchaseCandidates: [
-      { shippingFee: 20 }, { shippingFee: 0 },
-    ] })
-    expect(fillSalesQuotePurchaseAmounts(result, options, [{ id: 'a', quantity: 0.251 }]).prices[0].unitPrice).toBe('0')
+    const [initial] = fillSalesQuotePurchaseAmounts(settings, options, [{ id: 'a', quantity: 0.5 }]).prices
+    const allocated = changePurchaseCandidateQuantity(initial, 0, '0.500', 0.5)
+    expect(allocated.unitPrice).toBe('200')
+    expect(getQuotePurchaseCosts(allocated, 0.5)).toMatchObject({
+      matchesQuote: true, quantityMillis: 500n, shippingMillis: 62_500n,
+    })
+    for (const invalid of ['-1', '0.0001', '0.2.1']) {
+      expect(changePurchaseCandidateQuantity(allocated, 1, invalid, 0.5).unitPrice).toBe('')
+    }
+    const one = changePurchaseCandidateQuantity(initial, 0, '0.1', 0.3)
+    expect(changePurchaseCandidateQuantity(one, 1, '0.2', 0.3).unitPrice).toBe('100')
+  })
+
+  it('旧保存版は平均原価を維持し、数量を入力した時点で配分方式に切り替える', () => {
+    const purchaseCandidates = [
+      { storeProductName: 'A店', url: 'https://example.test/a', price: 1000, shippingFee: 200 },
+      { storeProductName: 'B店', url: 'https://example.test/b', price: 2000 },
+    ]
+    const oldPrice: QuotePrice = { ...blankPrice, purchaseAmountSource: 'ec', purchaseCandidates, unitPrice: '1900' }
+    const oldSettings = { ...settings, prices: [oldPrice] }
+    const preview = buildQuotePreview(parseQuoteSettings(oldSettings), [confirmedLine])
+    expect(preview.lines[0].unitPrice).toBe('1900')
+    expect(fillSalesQuotePurchaseAmounts(oldSettings, new Map(), confirmedItems)).toBe(oldSettings)
+    const allocated = changePurchaseCandidateQuantity(oldPrice, 1, '5', 5)
+    expect(allocated.unitPrice).toBe('2400')
+    expect(allocated.purchaseCandidates?.map(candidate => candidate.purchaseQuantity)).toEqual(['', '5'])
+    expect(oldPrice.purchaseCandidates?.[0]).not.toHaveProperty('purchaseQuantity')
+  })
+
+  it('旧方式の数量付き保存版を読み、編集時に同じ配分を加重平均で再計算する', () => {
+    const price: QuotePrice = {
+      ...blankPrice, purchaseAmountSource: 'ec', unitPrice: '2100', purchaseCandidates: [
+        { storeProductName: 'A店', url: 'https://example.test/a', price: 1000, shippingFee: 200, purchaseQuantity: '2' },
+        { storeProductName: 'B店', url: 'https://example.test/b', price: 2000, purchaseQuantity: '3' },
+      ],
+    }
+    const saved = { ...settings, prices: [price] }
+    expect(buildQuotePreview(parseQuoteSettings(saved), [confirmedLine]).lines[0].unitPrice).toBe('2100')
+    const edited = fillSalesQuotePurchaseAmounts(saved, new Map(), confirmedItems)
+    expect(edited.prices[0]).toMatchObject({ purchasePricingMethod: 'weighted', purchaseCandidates: price.purchaseCandidates, unitPrice: '2000' })
+    expect(saved.prices[0]).not.toHaveProperty('purchasePricingMethod')
   })
 
   it('送料やコメントだけの変更も検出し、既存の候補は反映操作まで保持する', () => {
@@ -77,7 +126,7 @@ describe('販売見積の購入金額', () => {
     const saved = fillSalesQuotePurchaseAmounts(settings, getPurchaseAmountOptions([{ ...sourceItem, ecPurchaseCandidates: [original] }]), confirmedItems)
     const options = getPurchaseAmountOptions([{ ...sourceItem, ecPurchaseCandidates: [{ ...original, shippingFee: 0, comment: '送料無料' }] }])
     expect(fillSalesQuotePurchaseAmounts(saved, options, confirmedItems)).toBe(saved)
-    expect(getPurchaseAmountUpdate(saved.prices[0], options.get('a'), 5)?.purchaseCandidates?.[0]).toMatchObject({ shippingFee: 0, comment: '送料無料' })
+    expect(getPurchaseAmountUpdate(saved.prices[0], options.get('a'), 5)?.purchaseCandidates?.[0]).toMatchObject({ shippingFee: 0, comment: '送料無料', purchaseQuantity: '5' })
   })
 
   it('0円を価格として扱い、回答なしやキャンセル品目は空欄を維持する', () => {

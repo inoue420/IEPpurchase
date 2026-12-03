@@ -1,12 +1,12 @@
 import { alignSalesQuotePrices, recalculateSalesQuoteSettings, salesQuoteSettingsEqual } from './salesQuoteSettingsEqual'
-import { fillSalesQuotePurchaseAmounts, getPurchaseAmountOptions, getPurchaseAmountUpdate, purchaseAmountSourceLabels, purchaseCandidatesEqual } from './salesQuotePurchaseAmounts'
+import { changePurchaseCandidateQuantity, fillSalesQuotePurchaseAmounts, getPurchaseAmountOptions, getPurchaseAmountUpdate, purchaseAmountSourceLabels, purchaseCandidatesEqual } from './salesQuotePurchaseAmounts'
 import { salesQuoteLineLabel } from './salesQuotePreparation'
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { Alert, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Link, MenuItem, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography } from '@mui/material'
 import { Timestamp, collection, doc, limit, onSnapshot, orderBy, query } from 'firebase/firestore'
 import { httpsCallable } from 'firebase/functions'
 import { firestore, firebaseFunctions } from '../../firebase/firebase'
-import { calculateQuoteUnitPrice, freeeDescription, hasUnsupportedFreeeDescription, buildQuotePreview, parseQuoteSettings, type QuotePreview, type QuotePrice, type QuotePurchaseCandidate, type QuoteSettings } from '../../../functions/src/salesQuoteModel'
+import { calculateQuoteUnitPrice, freeeDescription, getQuotePurchaseCosts, hasUnsupportedFreeeDescription, buildQuotePreview, parseQuoteSettings, purchaseQuantityMillis, type QuotePreview, type QuotePrice, type QuoteSettings } from '../../../functions/src/salesQuoteModel'
 import type { SalesQuoteTranslationItem } from './salesQuoteTranslationRepository'
 import type { RfqItem } from '../rfqs/rfqItemRepository'
 import { FreeePartnerPicker, type SelectedFreeePartner } from './FreeePartnerPicker'
@@ -43,26 +43,60 @@ const displayedAmount = (value: string) => value && Number.isFinite(Number(value
 const displayedPurchaseSource = (price: QuotePrice) => price.purchaseAmount || price.purchaseCandidates
   ? price.purchaseAmountSource ? purchaseAmountSourceLabels[price.purchaseAmountSource] : '保存済み（出所未記録）'
   : undefined
-function averageCandidateAmounts(candidates: QuotePurchaseCandidate[]) {
-  const unitPrice = candidates.reduce((sum, candidate) => sum + candidate.price, 0) / candidates.length
-  const shippingFee = candidates.reduce((sum, candidate) => sum + (candidate.shippingFee ?? 0), 0) / candidates.length
-  return { unitPrice, shippingFee }
+function candidateAmountLabels(price: QuotePrice, quantity: number) {
+  const costs = getQuotePurchaseCosts(price, quantity)
+  const shippingLabel = price.purchasePricingMethod === 'weighted' ? '加重平均送料／単位'
+    : costs?.allocated ? '注文送料の合計' : '候補の平均送料／注文'
+  if (!costs) return { unitPrice: '—', shippingFee: '—', shippingLabel }
+  const shippingDivisor = costs.weighted ? Number(costs.quantityMillis) : 1000 * (costs.allocated ? 1 : price.purchaseCandidates?.length ?? 1)
+  return {
+    unitPrice: costs.quantityMillis ? yen(Number(costs.merchandiseMillis) / Number(costs.quantityMillis)) : '—',
+    shippingFee: shippingDivisor ? yen(Number(costs.shippingMillis) / shippingDivisor) : '—',
+    shippingLabel,
+  }
 }
-function CandidateCosts({ candidates, quantity, unit }: { candidates: QuotePurchaseCandidate[]; quantity: number; unit: string }) {
-  const average = averageCandidateAmounts(candidates)
+function CandidateCosts({ price, quantity, unit, onQuantityChange }: {
+  price: QuotePrice; quantity: number; unit: string; onQuantityChange?: (index: number, value: string) => void
+}) {
+  const candidates = price.purchaseCandidates
+  if (!candidates?.length) return null
+  const costs = getQuotePurchaseCosts(price, quantity)
+  const weighted = price.purchasePricingMethod === 'weighted'
+  const legacy = candidates.every(candidate => candidate.purchaseQuantity === undefined)
+  const allocationMessage = costs?.matchesQuote ? undefined : costs
+    ? `購入数量の合計を見積数量（${quantity} ${unit}）に合わせてください。`
+    : '購入数量は0以上、小数3桁以内で入力してください。'
   return <Stack spacing={1}>
     <Box sx={{ display: 'grid', gap: 1, gridTemplateColumns: { xs: '1fr', md: 'repeat(auto-fit, minmax(220px, 1fr))' } }}>
-      {candidates.map((candidate, index) => <Box key={index} sx={{ p: 1.5, border: 1, borderColor: 'divider', borderRadius: 1, overflowWrap: 'anywhere' }}>
-        <Typography fontWeight="medium">{/^https?:\/\/\S+$/i.test(candidate.url)
-          ? <Link href={candidate.url} target="_blank" rel="noopener noreferrer">{candidate.storeProductName}</Link>
-          : candidate.storeProductName}</Typography>
-        <Typography variant="body2">単価 {yen(candidate.price)} × {quantity} {unit}</Typography>
-        <Typography variant="body2">送料 {candidate.shippingFee === undefined ? '未記載（0円で計算）' : yen(candidate.shippingFee)}</Typography>
-        <Typography variant="body2" fontWeight="medium">合計 {yen(candidate.price * quantity + (candidate.shippingFee ?? 0))}</Typography>
-        {candidate.comment && <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>{candidate.comment}</Typography>}
-      </Box>)}
+      {candidates.map((candidate, index) => {
+        const entered = candidate.purchaseQuantity ?? ''
+        const selected = legacy ? quantity : Number(entered)
+        const valid = legacy || purchaseQuantityMillis(entered) !== undefined
+        const orderTotal = selected > 0 ? candidate.price * selected + (candidate.shippingFee ?? 0) * (weighted ? selected : 1) : 0
+        return <Stack key={index} spacing={0.5} sx={{ p: 1.5, border: 1, borderColor: 'divider', borderRadius: 1, overflowWrap: 'anywhere' }}>
+          <Typography fontWeight="medium">{/^https?:\/\/\S+$/i.test(candidate.url)
+            ? <Link href={candidate.url} target="_blank" rel="noopener noreferrer">{candidate.storeProductName}</Link>
+            : candidate.storeProductName}</Typography>
+          <Typography variant="body2">単価 {yen(candidate.price)}</Typography>
+          <Typography variant="body2">送料（{weighted ? '単位あたり' : '注文あたり'}）{candidate.shippingFee === undefined ? '未記載（0円で計算）' : yen(candidate.shippingFee)}</Typography>
+          {onQuantityChange
+            ? <TextField size="small" label={`購入数量（${unit}）`} value={legacy && candidates.length === 1 ? String(quantity) : entered} error={!valid}
+              onChange={event => onQuantityChange(index, event.target.value)}
+              slotProps={{ htmlInput: { inputMode: 'decimal', maxLength: 12, 'aria-label': `候補${index + 1}の購入数量（${unit}）` } }} />
+            : <Typography variant="body2">{legacy ? '試算数量' : '購入数量'} {selected} {unit}</Typography>}
+          <Typography variant="body2" fontWeight="medium">{legacy ? '試算額' : '購入額'} {valid ? yen(orderTotal) : '—'}</Typography>
+          {candidate.comment && <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>{candidate.comment}</Typography>}
+        </Stack>
+      })}
     </Box>
-    <Typography variant="body2" fontWeight="medium">平均原価 {yen(average.unitPrice * quantity + average.shippingFee)}（{candidates.length}候補）</Typography>
+    {costs && <Typography variant="body2" fontWeight="medium">
+      {legacy
+        ? `従来の平均原価 ${yen(Number(costs.merchandiseMillis + costs.shippingMillis) / (1000 * candidates.length))}`
+        : `購入数量の合計 ${Number(costs.quantityMillis) / 1000} / ${quantity} ${unit} ／ 購入原価 ${yen(Number(costs.merchandiseMillis + costs.shippingMillis) / 1000)}`}
+    </Typography>}
+    {weighted && <Typography variant="body2" fontWeight="bold">総額（1{unit}あたり） {price.unitPrice ? displayedAmount(price.unitPrice) : '—'}</Typography>}
+    {legacy && onQuantityChange && <Typography variant="caption">購入数量を入力すると、その数量で原価を再計算します。</Typography>}
+    {allocationMessage && <Typography variant="body2" color="error">{allocationMessage}</Typography>}
   </Stack>
 }
 function Preview({ preview, memo, showCandidateCosts = false }: { preview: QuotePreview; memo?: string; showCandidateCosts?: boolean }) {
@@ -77,8 +111,8 @@ function Preview({ preview, memo, showCandidateCosts = false }: { preview: Quote
       {preview.lines.map(line => <TableRow key={line.rfqItemId}><TableCell sx={{ whiteSpace: 'pre-wrap', minWidth: 240 }}>{line.description}</TableCell><TableCell>{line.quantity} {line.unit}</TableCell><TableCell>{line.unitPrice} 円</TableCell><TableCell>{line.taxRate}%{line.reducedTaxRate ? '（軽減）' : ''}</TableCell><TableCell>{yen(line.amount)}</TableCell></TableRow>)}
     </TableBody></Table></TableContainer>
     {showCandidateCosts && preview.lines.map(line => {
-      const candidates = s.prices.find(price => price.rfqItemId === line.rfqItemId)?.purchaseCandidates
-      return candidates && <Box key={line.rfqItemId}><Typography variant="subtitle2" sx={{ mb: 1 }}>明細{line.lineNo} {line.partNumber} の購入予定候補</Typography><CandidateCosts candidates={candidates} quantity={line.quantity} unit={line.unit} /></Box>
+      const price = s.prices.find(price => price.rfqItemId === line.rfqItemId)
+      return price?.purchaseCandidates && <Box key={line.rfqItemId}><Typography variant="subtitle2" sx={{ mb: 1 }}>明細{line.lineNo} {line.partNumber} の購入予定候補</Typography><CandidateCosts price={price} quantity={line.quantity} unit={line.unit} /></Box>
     })}
     <Typography fontWeight="bold">税抜小計：{yen(preview.subtotal)} ／ 消費税：{yen(preview.tax)} ／ 合計：{yen(preview.total)}</Typography>
     {s.note && <Typography sx={{ whiteSpace: 'pre-wrap' }}>備考：{s.note}</Typography>}
@@ -117,8 +151,13 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
       ? purchaseCandidatesEqual(purchaseUpdate.after.purchaseCandidates, latestPurchaseOption.purchaseCandidates ?? [])
       : latestPurchaseOption.purchaseAmount === purchaseUpdate.after.purchaseAmount)
   const validPurchaseUpdate = !!purchaseUpdate?.after.unitPrice && Number(purchaseUpdate.after.unitPrice) <= 1_000_000_000
+  const pendingAllocation = !!purchaseUpdate?.after.purchaseCandidates
+    && !getQuotePurchaseCosts(purchaseUpdate.after, purchaseUpdate.item.quantity)?.matchesQuote
   const needsDescriptionResave = !!saved?.preview.lines.some(line => hasUnsupportedFreeeDescription(line.description))
   const hasLegacyMemo = !!saved && usesLegacyMemo(saved)
+  const recalculatedShipping = saved?.preview.settings.prices.some(previous => !previous.purchasePricingMethod
+    && previous.purchaseCandidates?.some(candidate => candidate.purchaseQuantity !== undefined)
+    && settings.prices.some(price => price.rfqItemId === previous.rfqItemId && price.purchasePricingMethod === 'weighted'))
   let localPreview: QuotePreview | null = null, validation = ''
   try { localPreview = buildQuotePreview(parseQuoteSettings(currentSettings), items) } catch (cause) { validation = cause instanceof Error ? cause.message : '入力を確認してください。' }
   const sourceChanged = !!saved && !!localPreview && (localPreview.lines.length !== saved.preview.lines.length || localPreview.lines.some(line => {
@@ -134,7 +173,7 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
     setSettings(previous => ({ ...previous, prices: previous.prices.map(price => price.rfqItemId === itemId ? change(price) : price) }))
   }
   function applyPurchaseUpdate() {
-    if (!purchaseUpdate || !purchaseUpdateCurrent || busy || !validPurchaseUpdate) return
+    if (!purchaseUpdate || !purchaseUpdateCurrent || busy || (!validPurchaseUpdate && !pendingAllocation)) return
     changePrice(purchaseUpdate.item.id, price => price === purchaseUpdate.before ? purchaseUpdate.after : price)
     setPurchaseUpdate(null)
   }
@@ -170,6 +209,7 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
     {saved && <Alert severity={saved.status === 'sent' ? 'success' : saved.status === 'draft' ? 'info' : 'warning'}>保存版 {saved.revision}：{statusLabels[saved.status]} ／ 接続事業所ID：{saved.companyId} ／ 顧客：{saved.customerName}</Alert>}
     {saved && !locked && <Alert severity="info">{updating ? `次回は同じfreee見積書（ID：${saved.updateTarget?.id} ／ 番号：${saved.updateTarget?.number || '—'}）を上書き更新します。見積書は増えません。` : saved.previousResult ? '次回は改訂見積を新規作成します。旧見積は保持し、見積書が1件増えます。' : '次回はfreeeに見積書を新規作成します。'}</Alert>}
     {!locked && <>
+      {!stale && recalculatedShipping && <Alert severity="info">保存版の送料を単位あたりの金額として再計算しました。金額を確認してから販売見積を保存してください。</Alert>}
       {stale && <Alert severity="warning" action={<Button disabled={busy} onClick={() => { if (saved) { setSettings(settingsForDraft(saved)); setBaseRevision(saved.revision); setPartner(saved.partnerName ? { id: Number(saved.preview.settings.partnerId), name: saved.partnerName, companyId: saved.companyId } : null) } }}>保存済みを読み直す</Button>}>保存版が更新されています。入力内容を確認してから読み直してください。</Alert>}
       <Box component="fieldset" disabled={busy || stale} sx={{ border: 0, p: 0, m: 0 }}><Stack spacing={2}>
         <TextField label="納品場所（RFQから反映）" value={deliveryLocation.deliveryLocationName} slotProps={{ htmlInput: { readOnly: true } }} helperText="変更する場合はRFQ詳細上部の納品場所を保存してください。この販売見積を保存すると、freeeの納品場所へ反映する値が確定します。" />
@@ -187,14 +227,14 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
           <TextField select label="単価の税区分" value={settings.taxEntryMethod} onChange={e => update('taxEntryMethod', e.target.value as QuoteSettings['taxEntryMethod'])}><MenuItem value="out">税別（外税）</MenuItem><MenuItem value="in">税込（内税）</MenuItem></TextField>
           {(['lineAmountFraction', 'taxFraction'] as const).map(key => <TextField key={key} select label={key === 'taxFraction' ? '消費税の端数処理' : '明細金額の端数処理'} value={settings[key]} onChange={e => update(key, e.target.value as QuoteSettings[typeof key])}>{Object.entries(fractionLabels).map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}</TextField>)}
         </Stack>
-        <Typography variant="body2">EC購入予定候補を反映した明細は、候補ごとの「単価 × 数量 ＋ 送料」を平均し、数量で割って単位あたりの原価を求めます。販売単価は、単位あたりの原価を「2−マージン」で割り、100円単位で四捨五入します。</Typography>
+        <Typography variant="body2">購入候補ごとの「（購入単価 ＋ 単位あたりの送料）× マージン × 購入数量」を合計し、見積数量で割った値を100円単位で四捨五入します。購入数量が空欄・0の候補は計算から除きます。</Typography>
         <TableContainer><Table size="small"><TableHead><TableRow><TableCell>確定明細</TableCell><TableCell>数量</TableCell><TableCell>購入金額（円）</TableCell><TableCell>送料（円）</TableCell><TableCell>マージン</TableCell><TableCell>販売単価（円）</TableCell><TableCell>税率</TableCell></TableRow></TableHead><TableBody>{items.map(item => {
           const price = settings.prices.find(p => p.rfqItemId === item.id)
           const option = purchaseOptions.get(item.id)
           const nextPrice = price && getPurchaseAmountUpdate(price, option, item.quantity)
           const applied = price?.purchaseCandidates
-          const candidates = option?.purchaseCandidates ?? applied
-          const average = applied && averageCandidateAmounts(applied)
+          const candidatePrice = applied ? price : nextPrice
+          const amounts = price?.purchaseCandidates && candidateAmountLabels(price, item.quantity)
           const changeCost = (change: Partial<Pick<QuotePrice, 'purchaseAmount' | 'purchaseAmountSource' | 'shippingFee' | 'margin'>>) => {
             changePrice(item.id, current => {
               const next = { ...current, ...change }
@@ -205,14 +245,14 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
             <TableCell sx={{ minWidth: 220, whiteSpace: 'pre-wrap' }}>{item.manufacturerName && <>{item.manufacturerName}<br /></>}{item.partNumber}<br />{item.outputDescription}<Typography variant="caption" display="block">摘要 {Array.from(freeeDescription(item.manufacturerName, item.partNumber, item.outputDescription)).length}/255文字</Typography>{!item.translatedDescription.trim() && <Typography color="warning.main" variant="caption">登録英訳なし：出力文の確認が必要</Typography>}</TableCell>
             <TableCell>{item.quantity} {item.unit}</TableCell>
             <TableCell sx={{ minWidth: 148 }}>
-              {average
-                ? <><Typography variant="body2">{yen(average.unitPrice)}／{item.unit}</Typography><Typography variant="caption" color="text.secondary">候補の平均単価</Typography></>
+              {amounts
+                ? <><Typography variant="body2">{amounts.unitPrice}</Typography><Typography variant="caption" color="text.secondary">候補の平均購入単価</Typography></>
                 : <TextField size="small" value={price?.purchaseAmount ?? ''} placeholder="未入力" onChange={e => changeCost({ purchaseAmount: e.target.value, purchaseAmountSource: 'manual' })} slotProps={{ htmlInput: { inputMode: 'numeric', 'aria-label': `明細${item.lineNo}の購入金額` } }} helperText={price && displayedPurchaseSource(price)} />}
               {price && nextPrice && !option?.purchaseCandidates && <Button size="small" onClick={() => setPurchaseUpdate({ item, before: price, after: nextPrice })}>仕入先回答の反映を確認</Button>}
             </TableCell>
             <TableCell>
-              {average
-                ? <><Typography variant="body2">{yen(average.shippingFee)}</Typography><Typography variant="caption" color="text.secondary">候補の平均送料／注文</Typography></>
+              {amounts
+                ? <><Typography variant="body2">{amounts.shippingFee}</Typography><Typography variant="caption" color="text.secondary">{amounts.shippingLabel}</Typography></>
                 : <TextField size="small" value={price?.shippingFee ?? ''} placeholder="未記載" onChange={e => changeCost({ shippingFee: e.target.value })} slotProps={{ htmlInput: { inputMode: 'numeric', 'aria-label': `明細${item.lineNo}の送料` } }} />}
             </TableCell>
             <TableCell><TextField required size="small" value={price?.margin ?? '1.2'} onChange={e => changeCost({ margin: e.target.value })} slotProps={{ htmlInput: { inputMode: 'decimal', 'aria-label': `明細${item.lineNo}のマージン` } }} /></TableCell>
@@ -223,18 +263,20 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
               changePrice(item.id, current => ({ ...current, taxRate, reducedTaxRate }))
             }} slotProps={{ htmlInput: { 'aria-label': `明細${item.lineNo}の税率` } }}><MenuItem value="10">10%</MenuItem><MenuItem value="8r">8%（軽減）</MenuItem><MenuItem value="8">8%</MenuItem><MenuItem value="0">0%</MenuItem></TextField></TableCell>
           </TableRow>
-          {candidates && <TableRow><TableCell colSpan={7}>
+          {candidatePrice?.purchaseCandidates && <TableRow><TableCell colSpan={7}>
             <Stack spacing={1}>
               <Stack direction="row" spacing={1} flexWrap="wrap" alignItems="center">
-                <Typography variant="subtitle2">明細{item.lineNo}の購入予定候補{option?.purchaseCandidates && nextPrice ? '（未反映）' : !option?.purchaseCandidates ? '（反映済みの候補）' : ''}</Typography>
-                {price && nextPrice && option?.purchaseCandidates && <Button size="small" onClick={() => setPurchaseUpdate({ item, before: price, after: nextPrice })}>候補の平均原価を反映</Button>}
+                <Typography variant="subtitle2">明細{item.lineNo}の購入予定候補{applied ? '' : '（未反映）'}</Typography>
+                {price && nextPrice && option?.purchaseCandidates && <Button size="small" onClick={() => setPurchaseUpdate({ item, before: price, after: nextPrice })}>{applied ? '候補の変更を反映' : '購入予定候補を反映'}</Button>}
                 {applied && <Button size="small" onClick={() => changePrice(item.id, current => {
                   const manual: QuotePrice = { ...current, purchaseAmountSource: 'manual', unitPrice: '' }
                   delete manual.purchaseCandidates
+                  delete manual.purchasePricingMethod
                   return manual
                 })}>手入力に切り替え</Button>}
               </Stack>
-              <CandidateCosts candidates={candidates} quantity={item.quantity} unit={item.unit} />
+              <CandidateCosts price={candidatePrice} quantity={item.quantity} unit={item.unit}
+                onQuantityChange={applied ? (index, value) => changePrice(item.id, current => changePurchaseCandidateQuantity(current, index, value, item.quantity)) : undefined} />
             </Stack>
           </TableCell></TableRow>}
           </Fragment>
@@ -251,23 +293,24 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
       {purchaseUpdate && <DialogContent>
         <Stack spacing={1}>
           <Typography>{salesQuoteLineLabel(purchaseUpdate.item)}</Typography>
-          {purchaseUpdate.after.purchaseCandidates && <CandidateCosts candidates={purchaseUpdate.after.purchaseCandidates} quantity={purchaseUpdate.item.quantity} unit={purchaseUpdate.item.unit} />}
+          {purchaseUpdate.after.purchaseCandidates && <CandidateCosts price={purchaseUpdate.after} quantity={purchaseUpdate.item.quantity} unit={purchaseUpdate.item.unit} />}
           <Table size="small"><TableHead><TableRow><TableCell>項目</TableCell><TableCell>現在</TableCell><TableCell>反映後</TableCell></TableRow></TableHead>
             <TableBody>
-              <TableRow><TableCell>購入単価</TableCell>{[purchaseUpdate.before, purchaseUpdate.after].map((price, index) => <TableCell key={index}>{price.purchaseCandidates ? yen(averageCandidateAmounts(price.purchaseCandidates).unitPrice) : displayedAmount(price.purchaseAmount)}</TableCell>)}</TableRow>
-              <TableRow><TableCell>送料</TableCell>{[purchaseUpdate.before, purchaseUpdate.after].map((price, index) => <TableCell key={index}>{price.purchaseCandidates ? `${yen(averageCandidateAmounts(price.purchaseCandidates).shippingFee)}／注文` : displayedAmount(price.shippingFee)}</TableCell>)}</TableRow>
+              <TableRow><TableCell>購入単価</TableCell>{[purchaseUpdate.before, purchaseUpdate.after].map((price, index) => <TableCell key={index}>{price.purchaseCandidates ? candidateAmountLabels(price, purchaseUpdate.item.quantity).unitPrice : displayedAmount(price.purchaseAmount)}</TableCell>)}</TableRow>
+              <TableRow><TableCell>送料</TableCell>{[purchaseUpdate.before, purchaseUpdate.after].map((price, index) => <TableCell key={index}>{price.purchaseCandidates ? candidateAmountLabels(price, purchaseUpdate.item.quantity).shippingFee : displayedAmount(price.shippingFee)}</TableCell>)}</TableRow>
               <TableRow><TableCell>出所</TableCell><TableCell>{displayedPurchaseSource(purchaseUpdate.before) ?? '—'}</TableCell><TableCell>{displayedPurchaseSource(purchaseUpdate.after)}</TableCell></TableRow>
               <TableRow><TableCell>販売単価</TableCell><TableCell>{displayedAmount(purchaseUpdate.before.unitPrice)}</TableCell><TableCell>{validPurchaseUpdate ? displayedAmount(purchaseUpdate.after.unitPrice) : '計算不可'}</TableCell></TableRow>
             </TableBody>
           </Table>
           {!purchaseUpdateCurrent && <Alert severity="warning">明細または転記元が変更されました。画面を閉じて、最新の金額を確認してください。</Alert>}
-          {purchaseUpdateCurrent && !validPurchaseUpdate && <Alert severity="warning">反映後の販売単価が入力範囲外です。送料とマージンを確認してください。</Alert>}
+          {purchaseUpdateCurrent && pendingAllocation && <Alert severity="info">候補を反映した後、各候補の購入数量を入力してください。</Alert>}
+          {purchaseUpdateCurrent && !validPurchaseUpdate && !pendingAllocation && <Alert severity="warning">反映後の販売単価が入力範囲外です。送料とマージンを確認してください。</Alert>}
           <Typography variant="body2">反映した金額を確定するには「販売見積を保存」を押してください。</Typography>
         </Stack>
       </DialogContent>}
       <DialogActions>
         <Button onClick={() => setPurchaseUpdate(null)}>キャンセル</Button>
-        <Button variant="contained" disabled={busy || !purchaseUpdateCurrent || !validPurchaseUpdate} onClick={applyPurchaseUpdate}>この明細に反映</Button>
+        <Button variant="contained" disabled={busy || !purchaseUpdateCurrent || (!validPurchaseUpdate && !pendingAllocation)} onClick={applyPurchaseUpdate}>この明細に反映</Button>
       </DialogActions>
     </Dialog>
     {saved && <>

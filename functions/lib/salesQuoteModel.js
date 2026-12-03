@@ -2,6 +2,8 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.record = record;
 exports.calculateSalesUnitPrice = calculateSalesUnitPrice;
+exports.purchaseQuantityMillis = purchaseQuantityMillis;
+exports.getQuotePurchaseCosts = getQuotePurchaseCosts;
 exports.calculateQuoteUnitPrice = calculateQuoteUnitPrice;
 exports.parseQuoteSettings = parseQuoteSettings;
 exports.hasUnsupportedFreeeDescription = hasUnsupportedFreeeDescription;
@@ -40,11 +42,11 @@ function optionalMoney(value, label) {
         throw new Error(`${label}は0〜10億円の整数で入力してください。`);
     return value;
 }
-function marginDivisor(margin) {
+function marginThousandths(margin) {
     const marginValue = Number(margin);
     if (!/^\d+(\.\d{1,3})?$/.test(margin) || marginValue <= 0 || marginValue >= 2)
         return 0;
-    return 2000 - Math.round(marginValue * 1000);
+    return Math.round(marginValue * 1000);
 }
 function calculateSalesUnitPrice(purchaseAmount, shippingFee, margin) {
     if (!purchaseAmount)
@@ -55,25 +57,55 @@ function calculateSalesUnitPrice(purchaseAmount, shippingFee, margin) {
     if (shippingFee !== '' && (!/^\d{1,10}$/.test(shippingFee) || shipping > 1_000_000_000))
         return '';
     // Use integer thousandths so decimal subtraction does not shift rounding ties.
-    const divisor = marginDivisor(margin);
-    if (!divisor)
+    const multiplier = marginThousandths(margin);
+    if (!multiplier)
         return '';
+    const divisor = 2000 - multiplier;
     return String(Math.round(((purchase + shipping) * 1000) / (divisor * 100)) * 100);
 }
 function quoteQuantityIsValid(quantity) {
     return quantity > 0 && quantity <= 99_999_999.999 && /^\d+(\.\d{1,3})?$/.test(String(quantity));
 }
-function calculateQuoteUnitPrice(price, quantity) {
+function purchaseQuantityMillis(value) {
+    if (value === '')
+        return 0n;
+    return /^\d{1,8}(\.\d{0,3})?$/.test(value) ? millis(value) : undefined;
+}
+function getQuotePurchaseCosts(price, quantity) {
     const candidates = price.purchaseCandidates;
-    if (!candidates?.length)
+    if (!candidates?.length || !quoteQuantityIsValid(quantity))
+        return undefined;
+    const weighted = price.purchasePricingMethod === 'weighted';
+    const allocated = candidates.some(candidate => candidate.purchaseQuantity !== undefined);
+    const quoteMillis = millis(String(quantity));
+    let quantityMillis = 0n, merchandiseMillis = 0n, shippingMillis = 0n;
+    for (const candidate of candidates) {
+        const candidateMillis = allocated ? purchaseQuantityMillis(candidate.purchaseQuantity ?? '') : quoteMillis;
+        if (candidateMillis === undefined)
+            return undefined;
+        quantityMillis += candidateMillis;
+        merchandiseMillis += BigInt(candidate.price) * candidateMillis;
+        if (candidateMillis > 0n)
+            shippingMillis += BigInt(candidate.shippingFee ?? 0) * (weighted ? candidateMillis : 1000n);
+    }
+    return {
+        allocated, weighted, quantityMillis, merchandiseMillis, shippingMillis,
+        matchesQuote: !allocated || quantityMillis === quoteMillis,
+    };
+}
+function calculateQuoteUnitPrice(price, quantity) {
+    if (!price.purchaseCandidates?.length)
         return calculateSalesUnitPrice(price.purchaseAmount, price.shippingFee, price.margin);
-    const divisor = marginDivisor(price.margin);
-    if (!divisor || !quoteQuantityIsValid(quantity))
+    const margin = marginThousandths(price.margin);
+    const costs = getQuotePurchaseCosts(price, quantity);
+    if (!margin || !costs?.matchesQuote)
         return '';
-    const quantityMillis = millis(String(quantity));
-    // Apply the margin to the average order total divided by quantity, without rounding either intermediate value.
-    const totalMillis = candidates.reduce((sum, candidate) => sum + BigInt(candidate.price) * quantityMillis + BigInt(candidate.shippingFee ?? 0) * 1000n, 0n);
-    const denominator = BigInt(candidates.length) * quantityMillis * BigInt(divisor) * 100n;
+    const totalMillis = costs.merchandiseMillis + costs.shippingMillis;
+    if (costs.weighted) {
+        return String(divide(totalMillis * BigInt(margin), costs.quantityMillis * 1000n * 100n, 'round') * 100n);
+    }
+    // Keep the original per-order shipping and margin formula for older revisions.
+    const denominator = costs.quantityMillis * BigInt(2000 - margin) * 100n;
     return String(divide(totalMillis * 1000n, denominator, 'round') * 100n);
 }
 function candidateMoney(value, label) {
@@ -84,16 +116,25 @@ function candidateMoney(value, label) {
 function parsePurchaseCandidates(value) {
     if (!Array.isArray(value) || value.length < 1 || value.length > 10)
         throw new Error('購入予定候補は1〜10件で指定してください。');
-    return value.map(entry => {
+    const candidates = value.map(entry => {
         const candidate = record(entry);
+        const quantity = candidate.purchaseQuantity;
+        if (quantity !== undefined && (typeof quantity !== 'string' || purchaseQuantityMillis(quantity) === undefined)) {
+            throw new Error('購入数量は0以上、小数3桁以内で入力してください。');
+        }
         return {
             storeProductName: text(candidate.storeProductName, 'ストア掲載商品名', 500),
             url: text(candidate.url, '商品URL', 2000),
             price: candidateMoney(candidate.price, '候補単価'),
             ...(candidate.shippingFee === undefined ? {} : { shippingFee: candidateMoney(candidate.shippingFee, '候補送料') }),
             ...(candidate.comment === undefined ? {} : { comment: text(candidate.comment, 'コメント', 500, false) }),
+            ...(quantity === undefined ? {} : { purchaseQuantity: String(Number(quantity)) }),
         };
     });
+    if (candidates.some(candidate => candidate.purchaseQuantity !== undefined) && candidates.some(candidate => candidate.purchaseQuantity === undefined)) {
+        throw new Error('すべての候補に購入数量を指定してください。');
+    }
+    return candidates;
 }
 function parseQuoteSettings(value) {
     const d = record(value);
@@ -117,10 +158,13 @@ function parseQuoteSettings(value) {
         const purchaseAmountSource = p.purchaseAmountSource === undefined ? undefined : choice(p.purchaseAmountSource, ['ec', 'supplier', 'manual'], '購入金額の出所');
         const shippingFee = optionalMoney(p.shippingFee, '送料');
         const purchaseCandidates = p.purchaseCandidates === undefined ? undefined : parsePurchaseCandidates(p.purchaseCandidates);
+        const purchasePricingMethod = p.purchasePricingMethod === undefined ? undefined : choice(p.purchasePricingMethod, ['weighted'], '購入価格の計算方式');
         if (purchaseCandidates && (purchaseAmountSource !== 'ec' || purchaseAmount || shippingFee))
             throw new Error('購入予定候補を反映した明細の価格は、候補の単価と送料から計算してください。');
+        if (purchasePricingMethod && !purchaseCandidates?.every(candidate => candidate.purchaseQuantity !== undefined))
+            throw new Error('加重平均で計算する候補には購入数量を指定してください。');
         const margin = p.margin === undefined ? '1.2' : text(p.margin, 'マージン', 8);
-        if (!marginDivisor(margin))
+        if (!marginThousandths(margin))
             throw new Error('マージンは0より大きく2未満、小数3桁以内で入力してください。');
         const unitPrice = text(p.unitPrice, '販売単価', 14);
         if (!/^\d{1,10}(\.\d{1,3})?$/.test(unitPrice) || Number(unitPrice) > 1_000_000_000)
@@ -133,6 +177,7 @@ function parseQuoteSettings(value) {
         return { rfqItemId: text(p.rfqItemId, '品目ID', 128), purchaseAmount, shippingFee, margin, unitPrice, taxRate, reducedTaxRate: p.reducedTaxRate,
             ...((purchaseAmount || purchaseCandidates) && purchaseAmountSource ? { purchaseAmountSource } : {}),
             ...(purchaseCandidates ? { purchaseCandidates } : {}),
+            ...(purchasePricingMethod ? { purchasePricingMethod } : {}),
         };
     });
     if (new Set(prices.map(p => p.rfqItemId)).size !== prices.length)
@@ -188,8 +233,13 @@ function buildQuotePreview(settings, source) {
             warnings.push(`明細${s.lineNo}：登録英訳が未入力、または出力文に日本語が含まれています。`);
         if (!quoteQuantityIsValid(s.quantity))
             throw new Error(`明細${s.lineNo}：freeeへ送信できる数量は小数3桁以内、99999999.999以下です。`);
-        if (purchaseCandidates && calculateQuoteUnitPrice(settingsPrice, s.quantity) !== price.unitPrice)
-            throw new Error(`明細${s.lineNo}：販売単価を購入予定候補の平均原価から計算してください。`);
+        if (purchaseCandidates) {
+            const costs = getQuotePurchaseCosts(settingsPrice, s.quantity);
+            if (!costs?.matchesQuote)
+                throw new Error(`明細${s.lineNo}：購入数量の合計を見積数量（${s.quantity} ${s.unit}）に合わせてください。`);
+            if (calculateQuoteUnitPrice(settingsPrice, s.quantity) !== price.unitPrice)
+                throw new Error(`明細${s.lineNo}：販売単価を購入予定候補の原価から計算してください。`);
+        }
         const amount = divide(millis(String(s.quantity)) * millis(price.unitPrice), 1000000n, settings.lineAmountFraction);
         const key = `${price.taxRate}:${price.reducedTaxRate}`;
         const group = groups.get(key) ?? { amount: 0n, rate: price.taxRate };

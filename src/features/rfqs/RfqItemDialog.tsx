@@ -147,7 +147,7 @@ export function RfqItemDialog({ rfqId, item, products, onClose, onSaved }: { rfq
                 {/^https?:\/\/.+/i.test(candidate.url) && <Link href={candidate.url} target="_blank" rel="noopener noreferrer">商品ページを開く</Link>}
                 <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
                   <TextField label="価格（円／単位）" fullWidth type="number" value={candidate.price} disabled={busy} slotProps={{ htmlInput: { min: 0, max: 1_000_000_000, step: 1 } }} onChange={event => changeCandidate(index, { price: event.target.value })} />
-                  <TextField label="送料（円／注文）" fullWidth type="number" value={candidate.shippingFee} disabled={busy} slotProps={{ htmlInput: { min: 0, max: 1_000_000_000, step: 1 } }} onChange={event => changeCandidate(index, { shippingFee: event.target.value })} />
+                  <TextField label="送料（円／単位）" fullWidth type="number" value={candidate.shippingFee} disabled={busy} slotProps={{ htmlInput: { min: 0, max: 1_000_000_000, step: 1 } }} onChange={event => changeCandidate(index, { shippingFee: event.target.value })} />
                 </Stack>
                 <TextField label="コメント" multiline minRows={2} value={candidate.comment} disabled={busy} slotProps={{ htmlInput: { maxLength: 500 } }} onChange={event => changeCandidate(index, { comment: event.target.value })} />
               </Stack>
@@ -167,7 +167,7 @@ export function RfqItemDialog({ rfqId, item, products, onClose, onSaved }: { rfq
     <DialogTitle id="multiple-purchase-title">購入予定候補を複数保存しますか？</DialogTitle>
     <DialogContent>
       <DialogContentText id="multiple-purchase-description">
-        購入予定候補が{pendingSave?.ecPurchaseCandidates.filter(candidate => candidate.purchasePlanned).length}件選択されています。OKを押すと選択した候補をすべて保存します。販売見積では、各候補の価格・数量・送料から品目の平均原価を計算します。
+        購入予定候補が{pendingSave?.ecPurchaseCandidates.filter(candidate => candidate.purchasePlanned).length}件選択されています。OKを押すと選択した候補をすべて保存します。販売見積で、各候補から購入する数量を指定できます。
       </DialogContentText>
     </DialogContent>
     <DialogActions>

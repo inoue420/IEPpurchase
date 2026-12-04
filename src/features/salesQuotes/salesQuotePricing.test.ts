@@ -9,6 +9,16 @@ const preview = () => buildQuotePreview(settings(), [line])
 const payload = () => toFreeePayload(preview(), 456, 'IEPpurchase:rfq:v1')
 const response = (change: Record<string, unknown> = {}) => ({ quotation: { id: 1, quotation_number: 'Q-1', company_id: 456, partner_id: 123, total_amount: 220, amount_tax: 20, lines: payload().lines, report_url: 'https://invoice.freee.co.jp/reports/1', ...change } })
 
+it.each([['個', 'EA'], ['EA', 'EA'], ['kg', 'kg']])('uses %s as %s in the freee preview and payload', (unit, expectedUnit) => {
+  const quoteSettings = settings({ subject: 'Quotation Response', prices: [{ rfqItemId: line.rfqItemId, unitPrice: '100', taxRate: 0, reducedTaxRate: false }] })
+  const source = { ...line, unit }
+  const quote = buildQuotePreview(quoteSettings, [source])
+  expect(quote.lines[0]).toMatchObject({ unit: expectedUnit, quantity: 2, taxRate: 0 })
+  expect(quote).toMatchObject({ subtotal: 200, tax: 0, total: 200 })
+  expect(toFreeePayload(quote, 456, 'memo')).toMatchObject({ subject: 'Quotation Response', lines: [{ unit: expectedUnit, quantity: 2, tax_rate: 0 }] })
+  expect(source.unit).toBe(unit)
+})
+
 describe('delivery location in freee quotations', () => {
   it('snapshots the selected name into POST /iv/quotations and verifies the response', async () => {
     const selected = settings({ deliveryLocationId: 'location', deliveryLocationName: '東京倉庫' })

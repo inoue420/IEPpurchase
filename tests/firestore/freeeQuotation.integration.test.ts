@@ -519,17 +519,20 @@ describe('P3-005 invalid translated quotation acceptance', () => {
 // P3-005: verify multiple translated lines at the actual HTTP boundary.
 describe('P3-005 multiple translated lines', () => {
   it('retains Unicode, newlines, money and immutable history after RFQ edits', async () => {
-    await db.doc('salesQuotes/rfq/items/item').update({ outputDescription: 'Hex bolt\nStainless steel' })
+    await db.doc('salesQuotes/rfq/items/item').update({ unit: '個', outputDescription: 'Hex bolt\nStainless steel' })
     await db.doc('salesQuotes/rfq/items/second').set({ ...source, rfqItemId: 'second', lineNo: 2, partNumber: '0002-Ω', quantity: 1.5, originalDescription: 'ワッシャー', translatedDescription: '', outputDescription: 'Washer Ø10\nFor M10 bolt', confirmedAt: Timestamp.now() })
-    const saved = await run(saveSalesQuotePricing, { expectedRevision: 0, settings: { ...settings, translationsReviewed: true, prices: [...settings.prices, { rfqItemId: 'second', unitPrice: '80', taxRate: 8, reducedTaxRate: false }] } })
+    const saved = await run(saveSalesQuotePricing, { expectedRevision: 0, settings: { ...settings, partnerTitle: '(空白)', translationsReviewed: true, prices: [...settings.prices, { rfqItemId: 'second', unitPrice: '80', taxRate: 8, reducedTaxRate: false }] } })
     expect(saved.preview).toMatchObject({ subtotal: 320, tax: 29, total: 349 })
+    expect(saved.preview.lines.map(line => line.unit)).toEqual(['EA', 'pcs'])
+    expect((await db.doc('salesQuotes/rfq/items/item').get()).get('unit')).toBe('個')
     expect(saved.preview.warnings).toHaveLength(1)
     const snapshot = (await ref().collection('revisions').doc('1').get()).data()
     await db.doc('rfqs/rfq/items/item').set({ originalDescription: '変更後', translatedDescription: 'Changed', partNumber: 'OTHER', quantity: 99 })
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body)) as FreeeQuotePayload
+      expect(body.partner_title).toBe('(空白)')
       expect(body.lines).toEqual([
-        { type: 'item', description: 'ACME A-1 Hex bolt Stainless steel', quantity: 2, unit: 'pcs', unit_price: '100', tax_rate: 10, reduced_tax_rate: false, withholding: false },
+        { type: 'item', description: 'ACME A-1 Hex bolt Stainless steel', quantity: 2, unit: 'EA', unit_price: '100', tax_rate: 10, reduced_tax_rate: false, withholding: false },
         { type: 'item', description: '0002-Ω Washer Ø10 For M10 bolt', quantity: 1.5, unit: 'pcs', unit_price: '80', tax_rate: 8, reduced_tax_rate: false, withholding: false },
       ])
       return new Response(JSON.stringify({ quotation: { ...successfulResponse(saved).quotation, total_amount: 349, amount_tax: 29 } }))

@@ -57,6 +57,17 @@ describe('Git release version', () => {
     expect(readGitVersion(repositoryPath)).toMatch(/^v1\.0\.0-1-g[0-9a-f]+（開発版）$/)
   })
 
+  it('shows the bumped app version before tagging, and the release version after tagging', () => {
+    git('tag', 'v1.0.13')
+    expect(readGitVersion(repositoryPath, false, '1.0.14')).toMatch(/^v1\.0\.14-g[0-9a-f]+（開発版）$/)
+    writeFileSync(join(repositoryPath, 'app.txt'), 'updated\n')
+    expect(readGitVersion(repositoryPath, false, '1.0.14')).toMatch(/^v1\.0\.14-g[0-9a-f]+-dirty（開発版）$/)
+    git('add', 'app.txt')
+    git('commit', '-m', 'Update')
+    git('tag', 'v1.0.14')
+    expect(readGitVersion(repositoryPath, false, '1.0.14')).toBe('v1.0.14')
+  })
+
   it('marks both edited files and new untracked files as development builds', () => {
     git('tag', 'v1.0.0')
     writeFileSync(join(repositoryPath, 'app.txt'), 'uncommitted\n')

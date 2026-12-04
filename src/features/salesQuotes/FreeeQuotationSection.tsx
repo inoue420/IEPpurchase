@@ -25,6 +25,8 @@ interface SavedQuote {
 interface History { id: string; action: string; revision: number; userId: string; createdAt: Timestamp | null; message: string; operation?: 'create' | 'update'; result?: SavedQuote['result']; previousResult?: SavedQuote['result'] }
 const yen = (value: number) => `${value.toLocaleString('ja-JP')} 円`
 const fractionLabels = { omit: '切り捨て', round: '四捨五入', round_up: '切り上げ' }
+const defaultTaxRate = 0
+const partnerTitleLabels: Record<QuoteSettings['partnerTitle'], string> = { '(空白)': '敬称なし', 御中: '御中', 様: '様' }
 const statusLabels = { draft: '下書き', sending: '転記中・結果確認待ち', failed: '反映未完了（再試行可能）', uncertain: '結果不明（再転記停止）', sent: '転記済み' }
 const actionLabels: Record<string, string> = { saved: '販売見積保存', revision_started: '改訂の編集開始', sending: '転記開始', failed: '転記拒否', uncertain: '結果不明', sent: '転記成功', reconciled: '転記結果を照合' }
 function usesLegacyMemo(saved: SavedQuote): boolean {
@@ -36,8 +38,8 @@ function settingsForEditing(saved: SavedQuote): QuoteSettings {
 }
 function defaults(items: SalesQuoteTranslationItem[]): QuoteSettings {
   const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Tokyo' })
-  return { partnerId: '', quotationDate: today, expirationDate: '', subject: '', quotationNumber: '', partnerTitle: '御中', taxEntryMethod: 'out', taxFraction: 'omit', lineAmountFraction: 'omit', note: '', translationsReviewed: false,
-    prices: items.map(item => ({ rfqItemId: item.id, purchaseAmount: '', shippingFee: '', margin: '1.2', unitPrice: '', taxRate: 10, reducedTaxRate: false })) }
+  return { partnerId: '', quotationDate: today, expirationDate: '', subject: 'Quotation Response', quotationNumber: '', partnerTitle: '(空白)', taxEntryMethod: 'out', taxFraction: 'omit', lineAmountFraction: 'omit', note: '', translationsReviewed: false,
+    prices: items.map(item => ({ rfqItemId: item.id, purchaseAmount: '', shippingFee: '', margin: '1.2', unitPrice: '', taxRate: defaultTaxRate, reducedTaxRate: false })) }
 }
 const displayedAmount = (value: string) => value && Number.isFinite(Number(value)) ? yen(Number(value)) : value || '空欄'
 const displayedPurchaseSource = (price: QuotePrice) => price.purchaseAmount || price.purchaseCandidates
@@ -103,7 +105,7 @@ function Preview({ preview, memo, showCandidateCosts = false }: { preview: Quote
   const s = preview.settings
   return <Stack spacing={1}>
     <Typography>件名：{s.subject} ／ 見積日：{s.quotationDate} ／ 有効期限：{s.expirationDate || '指定なし'}</Typography>
-    <Typography>freee取引先ID：{s.partnerId} ／ 敬称：{s.partnerTitle} ／ 見積書番号：{s.quotationNumber || 'freeeで自動採番'}</Typography>
+    <Typography>freee取引先ID：{s.partnerId} ／ {s.partnerTitle === '(空白)' ? partnerTitleLabels[s.partnerTitle] : `敬称：${partnerTitleLabels[s.partnerTitle]}`} ／ 見積書番号：{s.quotationNumber || 'freeeで自動採番'}</Typography>
     <Typography>納品場所：{s.deliveryLocationName || '未指定'}</Typography>
     <Typography variant="body2">JPY・{s.taxEntryMethod === 'out' ? '税別' : '税込'}単価 ／ 明細金額：{fractionLabels[s.lineAmountFraction]} ／ 税率ごとの消費税：{fractionLabels[s.taxFraction]}</Typography>
     {preview.warnings.map(warning => <Alert key={warning} severity="warning">{warning} 利用者による確認済みです。</Alert>)}
@@ -216,7 +218,7 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
         <Stack direction={{ xs: 'column', md: 'row' }} spacing={2}>
           <FreeePartnerPicker value={partner} disabled={busy || stale || (updating && !!partner)} onChange={selected => { setPartner(selected); update('partnerId', String(selected.id)) }} />
           <TextField required label="件名" value={settings.subject} onChange={e => update('subject', e.target.value)} sx={{ flex: 1 }} />
-          <TextField select label="敬称" value={settings.partnerTitle} onChange={e => update('partnerTitle', e.target.value as QuoteSettings['partnerTitle'])}>{['御中', '様', '(空白)'].map(value => <MenuItem key={value} value={value}>{value}</MenuItem>)}</TextField>
+          <TextField select label="敬称" value={settings.partnerTitle} onChange={e => update('partnerTitle', e.target.value as QuoteSettings['partnerTitle'])}>{Object.entries(partnerTitleLabels).map(([value, label]) => <MenuItem key={value} value={value}>{label}</MenuItem>)}</TextField>
         </Stack>
         <Stack direction={{ xs: 'column', md: 'row' }} spacing={2}>
           <TextField required label="見積日" type="date" slotProps={{ inputLabel: { shrink: true } }} value={settings.quotationDate} onChange={e => update('quotationDate', e.target.value)} />
@@ -257,7 +259,7 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
             </TableCell>
             <TableCell><TextField required size="small" value={price?.margin ?? '1.2'} onChange={e => changeCost({ margin: e.target.value })} slotProps={{ htmlInput: { inputMode: 'decimal', 'aria-label': `明細${item.lineNo}のマージン` } }} /></TableCell>
             <TableCell><TextField required size="small" value={price?.unitPrice ?? ''} slotProps={{ htmlInput: { readOnly: true, 'aria-label': `明細${item.lineNo}の販売単価` } }} helperText="100円単位" /></TableCell>
-            <TableCell><TextField select size="small" value={price?.reducedTaxRate ? '8r' : String(price?.taxRate ?? 10)} onChange={e => {
+            <TableCell><TextField select size="small" value={price?.reducedTaxRate ? '8r' : String(price?.taxRate ?? defaultTaxRate)} onChange={e => {
               const taxRate = e.target.value === '8r' ? 8 : Number(e.target.value) as 0 | 8 | 10
               const reducedTaxRate = e.target.value === '8r'
               changePrice(item.id, current => ({ ...current, taxRate, reducedTaxRate }))

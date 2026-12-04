@@ -236,7 +236,9 @@ export function buildQuotePreview(settings: QuoteSettings, source: ConfirmedLine
     const key = `${price.taxRate}:${price.reducedTaxRate}`
     const group = groups.get(key) ?? { amount: 0n, rate: price.taxRate }
     group.amount += amount; groups.set(key, group)
-    return { ...s, ...price, description, amount: Number(amount) }
+    // Use the customer-facing unit for the freee preview and payload.
+    const unit = s.unit.trim() === '個' ? 'EA' : s.unit
+    return { ...s, ...price, unit, description, amount: Number(amount) }
   })
   if (warnings.length && !settings.translationsReviewed) throw new Error(`${warnings.join('\n')} プレビューで確認し、翻訳確認にチェックしてください。`)
   let sum = 0n, tax = 0n

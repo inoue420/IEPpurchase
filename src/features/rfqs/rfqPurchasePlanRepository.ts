@@ -43,6 +43,16 @@ export function purchasePlanCandidateKey(candidate: PurchasePlanCandidate | null
   return candidate ? JSON.stringify([candidate.storeProductName, candidate.url, candidate.price, candidate.shippingFee, candidate.comment]) : ''
 }
 
+export function currentPurchasePlanOptions(current: EcPurchaseCandidate[], saved: PurchasePlanCandidate[]) {
+  const savedKeys = new Set(saved.map(purchasePlanCandidateKey))
+  const savedUrls = new Set(saved.map(candidate => candidate.url))
+  return new Map(readCandidates(current).map(candidate => {
+    const key = purchasePlanCandidateKey(candidate)
+    const quoteMatch = savedKeys.has(key) ? 'included' : savedUrls.has(candidate.url) ? 'same-url' : 'none'
+    return [key, { candidate, quoteMatch }] as const
+  }))
+}
+
 export function purchasePlanOptions(saved: PurchasePlanCandidate[], current: EcPurchaseCandidate[], added: PurchasePlanCandidate[]) {
   const candidates = new Map<string, { candidate: PurchasePlanCandidate; source: string }>()
   function include(values: PurchasePlanCandidate[], source: string) {

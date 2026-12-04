@@ -2,7 +2,7 @@ import { useContext, useId, useRef, useState, type FormEvent } from 'react'
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Link, MenuItem, Stack, TextField, Typography } from '@mui/material'
 import { RfqPurchasePlanningContext } from './rfqPurchasePlanningContext'
 import { EcPurchaseCandidateFields, type EcPurchaseCandidateFieldsValue } from './EcPurchaseCandidateFields'
-import { changeRfqPurchasePlan, MAX_ADDITIONAL_PURCHASE_CANDIDATES, purchasePlanCandidateKey, purchasePlanCandidateSchema, purchasePlanOptions, type PurchasePlanCandidate } from './rfqPurchasePlanRepository'
+import { changeRfqPurchasePlan, currentPurchasePlanOptions, MAX_ADDITIONAL_PURCHASE_CANDIDATES, purchasePlanCandidateKey, purchasePlanCandidateSchema, purchasePlanOptions, type PurchasePlanCandidate } from './rfqPurchasePlanRepository'
 import type { RfqItem } from './rfqItemRepository'
 import { rfqError } from './rfqError'
 
@@ -10,6 +10,7 @@ const emptyCandidate: EcPurchaseCandidateFieldsValue = { storeProductName: '', u
 const yen = (amount: number) => `${amount.toLocaleString('ja-JP')}円`
 const candidateCost = (candidate: PurchasePlanCandidate) =>
   `単価 ${yen(candidate.price)} ／ 送料 ${candidate.shippingFee === undefined ? '未入力' : yen(candidate.shippingFee)}`
+const quoteMatchLabels = { included: '見積に使用済み', 'same-url': '見積と同じURL・内容違い', none: '' }
 
 export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, disabled = false }: {
   rfqId: string; item: RfqItem; showAdditional?: boolean; disabled?: boolean
@@ -17,6 +18,7 @@ export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, d
   const planning = useContext(RfqPurchasePlanningContext)
   const [dialog, setDialog] = useState<'append' | 'select' | null>(null)
   const [draft, setDraft] = useState(emptyCandidate)
+  const [sourceKey, setSourceKey] = useState('')
   const [selection, setSelection] = useState('')
   const [expectedSelection, setExpectedSelection] = useState<PurchasePlanCandidate | null>(null)
   const [busy, setBusy] = useState(false)
@@ -29,7 +31,9 @@ export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, d
   const added = plan?.additionalCandidates ?? []
   const selected = plan?.selectedCandidate ?? null
   const selectedKey = purchasePlanCandidateKey(selected)
-  const options = purchasePlanOptions(planning.savedCandidates.get(item.id) ?? [], item.ecPurchaseCandidates, added)
+  const savedCandidates = planning.savedCandidates.get(item.id) ?? []
+  const options = purchasePlanOptions(savedCandidates, item.ecPurchaseCandidates, added)
+  const itemOptions = dialog === 'append' ? currentPurchasePlanOptions(item.ecPurchaseCandidates, savedCandidates) : null
   // A previously selected RFQ candidate may have been edited or removed since selection.
   if (selected && !options.has(selectedKey)) options.set(selectedKey, { candidate: selected, source: '選択中' })
   const ready = planning.ready && !disabled
@@ -40,9 +44,23 @@ export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, d
   function open(action: 'append' | 'select') {
     setError('')
     setDraft(emptyCandidate)
+    setSourceKey('')
     setSelection(selectedKey)
     setExpectedSelection(selected)
     setDialog(action)
+  }
+
+  function copyItemCandidate(key: string) {
+    const candidate = itemOptions?.get(key)?.candidate
+    setSourceKey(key)
+    setError('')
+    setDraft(candidate ? {
+      storeProductName: candidate.storeProductName,
+      url: candidate.url,
+      price: String(candidate.price),
+      shippingFee: String(candidate.shippingFee ?? ''),
+      comment: candidate.comment ?? '',
+    } : emptyCandidate)
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -96,7 +114,18 @@ export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, d
             <Typography variant="body2">{itemLabel}</Typography>
             {error && <Alert severity="error">{error}</Alert>}
             {dialog === 'append'
-              ? <EcPurchaseCandidateFields value={draft} disabled={busy} onChange={change => setDraft(previous => ({ ...previous, ...change }))} />
+              ? <>
+                {itemOptions && itemOptions.size > 0 && <TextField select label="品目の候補から取り込む"
+                  value={itemOptions.has(sourceKey) ? sourceKey : ''} disabled={busy} onChange={event => copyItemCandidate(event.target.value)}
+                  slotProps={{ inputLabel: { shrink: true }, select: { displayEmpty: true } }}>
+                  <MenuItem value="">手入力</MenuItem>
+                  {[...itemOptions].map(([key, { candidate, quoteMatch }]) =>
+                    <MenuItem key={key} value={key} sx={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+                      {candidate.storeProductName}（{candidateCost(candidate)}{quoteMatch !== 'none' && ` ／ ${quoteMatchLabels[quoteMatch]}`}）
+                    </MenuItem>)}
+                </TextField>}
+                <EcPurchaseCandidateFields value={draft} disabled={busy} onChange={change => setDraft(previous => ({ ...previous, ...change }))} />
+              </>
               : <TextField select label="購入先" value={options.has(selection) ? selection : ''} disabled={busy}
                 onChange={event => setSelection(event.target.value)} slotProps={{ inputLabel: { shrink: true }, select: { displayEmpty: true } }}>
                 <MenuItem value="">未選択</MenuItem>

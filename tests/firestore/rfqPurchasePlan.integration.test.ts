@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { assertFails, initializeTestEnvironment, type RulesTestEnvironment } from '@firebase/rules-unit-testing'
 import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { changeRfqPurchasePlan, purchasePlanCandidateSchema, purchasePlanOptions, type PurchasePlanCandidate } from '../../src/features/rfqs/rfqPurchasePlanRepository'
+import { changeRfqPurchasePlan, currentPurchasePlanOptions, purchasePlanCandidateSchema, purchasePlanOptions, type PurchasePlanCandidate } from '../../src/features/rfqs/rfqPurchasePlanRepository'
 
 const connection = vi.hoisted(() => ({ firestore: null as unknown }))
 vi.mock('../../src/firebase/firebase', () => ({ get firestore() { return connection.firestore } }))
@@ -20,7 +20,7 @@ const revisionPath = `${quotePath}/revisions/2`
 const itemPath = 'rfqs/rfq/items/item'
 const planPath = 'rfqs/rfq/purchasePlans/item'
 const db = () => env.authenticatedContext('buyer').firestore()
-const append = (candidate = better, itemId = 'item') => changeRfqPurchasePlan('rfq', itemId, { action: 'append', candidate })
+const append = (candidate: PurchasePlanCandidate = better, itemId = 'item') => changeRfqPurchasePlan('rfq', itemId, { action: 'append', candidate })
 const select = (candidate: PurchasePlanCandidate | null, expectedSelection: PurchasePlanCandidate | null = null) =>
   changeRfqPurchasePlan('rfq', 'item', { action: 'select', candidate, expectedSelection })
 
@@ -81,6 +81,24 @@ describe('freee転記後の購入計画', () => {
     expect([...purchasePlanOptions([quoted], [{ ...quoted, purchasePlanned: true }], [better, revised]).values()]).toEqual([
       { candidate: quoted, source: '見積時' }, { candidate: better, source: '転記後に追加' }, { candidate: revised, source: '転記後に追加' },
     ])
+  })
+
+  it('品目の候補を見積保存版と照合し、変更後の条件をコピーして追加できる', async () => {
+    const updated = { ...quoted, price: 85, shippingFee: 0, comment: '価格更新' }
+    const choices = [...currentPurchasePlanOptions([
+      { ...quoted, purchasePlanned: false },
+      { ...updated, purchasePlanned: true },
+      { ...better, purchasePlanned: true },
+      { ...quoted, purchasePlanned: true },
+    ], [quoted]).values()]
+    expect(choices).toEqual([
+      { candidate: quoted, quoteMatch: 'included' },
+      { candidate: updated, quoteMatch: 'same-url' },
+      { candidate: better, quoteMatch: 'none' },
+    ])
+    await append(choices[1].candidate)
+    expect((await getDoc(doc(db(), planPath))).data()?.additionalCandidates).toEqual([updated])
+    expect((await getDoc(doc(db(), revisionPath))).data()).toEqual(snapshot)
   })
 
   it('未転記・未認証・無効な品目への書き込みを拒否する', async () => {

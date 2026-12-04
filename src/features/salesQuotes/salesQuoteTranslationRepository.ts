@@ -21,6 +21,7 @@ export interface SalesQuoteTranslationItem {
 export interface SalesQuoteTranslation { rfqId: string; status: SalesQuoteTranslationStatus; createdAt: Timestamp | null; updatedAt: Timestamp | null; confirmedAt: Timestamp | null }
 export interface SalesQuoteExportState {
   revision: number; digest: string; status: 'draft' | 'failed' | 'sent' | 'sending' | 'uncertain'
+  lastSentRevision?: number
   editing?: boolean; operation?: 'create' | 'update'; updateTarget?: { id: number; number: string } | null
   result?: { id: number; number: string } | null; previousResult?: { id: number; number: string } | null
 }

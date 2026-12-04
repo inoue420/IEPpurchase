@@ -1,0 +1,115 @@
+import { collection, doc, onSnapshot, runTransaction, serverTimestamp } from 'firebase/firestore'
+import { firestore } from '../../firebase/firebase'
+import type { QuotePreview } from '../../../functions/src/salesQuoteModel'
+import type { SalesQuoteExportState } from '../salesQuotes/salesQuoteTranslationRepository'
+import type { EcPurchaseCandidate } from './rfqItemRepository'
+import { ecPurchaseCandidateSchema } from './rfqItemSchema'
+
+export type PurchasePlanCandidate = Omit<EcPurchaseCandidate, 'purchasePlanned'>
+export interface RfqPurchasePlan {
+  additionalCandidates: PurchasePlanCandidate[]
+  selectedCandidate: PurchasePlanCandidate | null
+}
+
+export const MAX_ADDITIONAL_PURCHASE_CANDIDATES = 10
+export const purchasePlanCandidateSchema = ecPurchaseCandidateSchema.omit({ purchasePlanned: true })
+  .refine(candidate => /^https?:\/\//i.test(candidate.url), { path: ['url'], message: 'URLはhttpまたはhttpsで入力してください。' })
+
+type SavedPricing = { preview?: Pick<QuotePreview, 'settings'> }
+type ExportState = Pick<SalesQuoteExportState, 'status' | 'revision' | 'lastSentRevision'>
+const planRef = (rfqId: string, itemId: string) => doc(firestore, 'rfqs', rfqId, 'purchasePlans', itemId)
+const exportRef = (rfqId: string) => doc(firestore, 'salesQuotes', rfqId, 'freeeExports', 'current')
+const revisionRef = (rfqId: string, revision: number) => doc(exportRef(rfqId), 'revisions', String(revision))
+
+export function lastTransferredQuoteRevision(value?: ExportState | null): number {
+  const revision = value?.status === 'sent' ? value.revision : value?.lastSentRevision
+  return typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0 ? revision : 0
+}
+
+function readCandidates(value: unknown): PurchasePlanCandidate[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap(candidate => {
+    const parsed = purchasePlanCandidateSchema.safeParse(candidate)
+    return parsed.success ? [parsed.data] : []
+  })
+}
+
+function readPlan(data?: Record<string, unknown>): RfqPurchasePlan {
+  const selected = purchasePlanCandidateSchema.safeParse(data?.selectedCandidate)
+  return { additionalCandidates: readCandidates(data?.additionalCandidates), selectedCandidate: selected.success ? selected.data : null }
+}
+
+export function purchasePlanCandidateKey(candidate: PurchasePlanCandidate | null): string {
+  return candidate ? JSON.stringify([candidate.storeProductName, candidate.url, candidate.price, candidate.shippingFee, candidate.comment]) : ''
+}
+
+export function purchasePlanOptions(saved: PurchasePlanCandidate[], current: EcPurchaseCandidate[], added: PurchasePlanCandidate[]) {
+  const candidates = new Map<string, { candidate: PurchasePlanCandidate; source: string }>()
+  function include(values: PurchasePlanCandidate[], source: string) {
+    for (const candidate of values) {
+      const key = purchasePlanCandidateKey(candidate)
+      if (!candidates.has(key)) candidates.set(key, { candidate, source })
+    }
+  }
+  include(saved, '見積時')
+  include(added, '転記後に追加')
+  include(readCandidates(current), '品目の候補')
+  return candidates
+}
+
+function savedQuoteCandidates(data: SavedPricing | undefined): Map<string, PurchasePlanCandidate[]> {
+  return new Map(data?.preview?.settings?.prices?.map(price => [price.rfqItemId, readCandidates(price.purchaseCandidates)]))
+}
+
+export function subscribeTransferredQuoteCandidates(rfqId: string, revision: number, onChange: (candidates: Map<string, PurchasePlanCandidate[]>) => void, onError: (error: Error) => void) {
+  return onSnapshot(revisionRef(rfqId, revision), snapshot => {
+    if (!snapshot.exists()) { onError(new Error('転記済みの見積保存版を読み込めません。')); return }
+    onChange(savedQuoteCandidates(snapshot.data()))
+  }, onError)
+}
+
+export function subscribeRfqPurchasePlans(rfqId: string, onChange: (plans: Map<string, RfqPurchasePlan>) => void, onError: (error: Error) => void) {
+  return onSnapshot(collection(firestore, 'rfqs', rfqId, 'purchasePlans'),
+    snapshot => onChange(new Map(snapshot.docs.map(plan => [plan.id, readPlan(plan.data())]))), onError)
+}
+
+type PlanChange = { action: 'append'; candidate: PurchasePlanCandidate } | {
+  action: 'select'; candidate: PurchasePlanCandidate | null; expectedSelection: PurchasePlanCandidate | null
+}
+
+export async function changeRfqPurchasePlan(rfqId: string, itemId: string, change: PlanChange): Promise<void> {
+  const candidate = change.candidate ? purchasePlanCandidateSchema.parse(change.candidate) : null
+  const ref = planRef(rfqId, itemId)
+  await runTransaction(firestore, async transaction => {
+    const [item, exported, plan] = await Promise.all([
+      transaction.get(doc(firestore, 'rfqs', rfqId, 'items', itemId)),
+      transaction.get(exportRef(rfqId)),
+      transaction.get(ref),
+    ])
+    if (!item.exists() || item.get('archivedAt') != null || item.get('status') === 'cancelled') throw new Error('品目が変更または削除されています。再読込してください。')
+    const revision = lastTransferredQuoteRevision(exported.data() as ExportState | undefined)
+    if (!revision) throw new Error('freeeへの見積転記後に購入計画を保存できます。')
+    const current = readPlan(plan.data())
+    const key = purchasePlanCandidateKey(candidate)
+    if (change.action === 'append' && candidate) {
+      if (current.additionalCandidates.some(value => purchasePlanCandidateKey(value) === key)) return
+      if (current.additionalCandidates.length >= MAX_ADDITIONAL_PURCHASE_CANDIDATES) throw new Error('転記後の購入候補は10件まで追加できます。')
+      current.additionalCandidates.push(candidate)
+    } else if (change.action === 'select') {
+      const selectedKey = purchasePlanCandidateKey(current.selectedCandidate)
+      if (key === selectedKey) return
+      if (selectedKey !== purchasePlanCandidateKey(change.expectedSelection)) throw new Error('購入先が他の画面で変更されました。購入先を選び直してください。')
+      if (candidate) {
+        const saved = await transaction.get(revisionRef(rfqId, revision))
+        const candidates = [
+          ...(savedQuoteCandidates(saved.data()).get(itemId) ?? []),
+          ...readCandidates(item.get('ecPurchaseCandidates')),
+          ...current.additionalCandidates,
+        ]
+        if (!candidates.some(value => purchasePlanCandidateKey(value) === key)) throw new Error('候補が変更されています。購入先を選び直してください。')
+      }
+      current.selectedCandidate = candidate
+    }
+    transaction.set(ref, { ...current, updatedAt: serverTimestamp() })
+  })
+}

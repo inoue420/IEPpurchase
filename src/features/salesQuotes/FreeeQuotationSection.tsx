@@ -1,7 +1,7 @@
 import { alignSalesQuotePrices, recalculateSalesQuoteSettings, salesQuoteSettingsEqual } from './salesQuoteSettingsEqual'
 import { changePurchaseCandidateQuantity, fillSalesQuotePurchaseAmounts, getPurchaseAmountOptions, getPurchaseAmountUpdate, purchaseAmountSourceLabels, purchaseCandidatesEqual } from './salesQuotePurchaseAmounts'
 import { salesQuoteLineLabel } from './salesQuotePreparation'
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { Fragment, useContext, useEffect, useMemo, useState } from 'react'
 import { Alert, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Link, MenuItem, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography } from '@mui/material'
 import { Timestamp, collection, doc, limit, onSnapshot, orderBy, query } from 'firebase/firestore'
 import { httpsCallable } from 'firebase/functions'
@@ -9,6 +9,8 @@ import { firestore, firebaseFunctions } from '../../firebase/firebase'
 import { calculateQuoteUnitPrice, freeeDescription, getQuotePurchaseCosts, hasUnsupportedFreeeDescription, buildQuotePreview, parseQuoteSettings, purchaseQuantityMillis, type QuotePreview, type QuotePrice, type QuoteSettings } from '../../../functions/src/salesQuoteModel'
 import type { SalesQuoteTranslationItem } from './salesQuoteTranslationRepository'
 import type { RfqItem } from '../rfqs/rfqItemRepository'
+import { RfqPurchasePlanControls } from '../rfqs/RfqPurchasePlanControls'
+import { RfqPurchasePlanningContext } from '../rfqs/rfqPurchasePlanningContext'
 import { FreeePartnerPicker, type SelectedFreeePartner } from './FreeePartnerPicker'
 import { subscribeRfq } from '../rfqs/rfqRepository'
 import type { DeliveryLocationSelection } from '../../../functions/src/deliveryLocationModel'
@@ -101,7 +103,10 @@ function CandidateCosts({ price, quantity, unit, onQuantityChange }: {
     {allocationMessage && <Typography variant="body2" color="error">{allocationMessage}</Typography>}
   </Stack>
 }
-function Preview({ preview, memo, showCandidateCosts = false }: { preview: QuotePreview; memo?: string; showCandidateCosts?: boolean }) {
+function Preview({ preview, memo, showCandidateCosts = false, purchasePlanning }: {
+  preview: QuotePreview; memo?: string; showCandidateCosts?: boolean
+  purchasePlanning?: { rfqId: string; itemsById: Map<string, RfqItem> }
+}) {
   const s = preview.settings
   return <Stack spacing={1}>
     <Typography>件名：{s.subject} ／ 見積日：{s.quotationDate} ／ 有効期限：{s.expirationDate || '指定なし'}</Typography>
@@ -112,9 +117,17 @@ function Preview({ preview, memo, showCandidateCosts = false }: { preview: Quote
     <TableContainer><Table size="small"><TableHead><TableRow><TableCell>freee摘要（メーカー名＋品番＋確定出力文）</TableCell><TableCell>数量</TableCell><TableCell>販売単価</TableCell><TableCell>税率</TableCell><TableCell>明細金額</TableCell></TableRow></TableHead><TableBody>
       {preview.lines.map(line => <TableRow key={line.rfqItemId}><TableCell sx={{ whiteSpace: 'pre-wrap', minWidth: 240 }}>{line.description}</TableCell><TableCell>{line.quantity} {line.unit}</TableCell><TableCell>{line.unitPrice} 円</TableCell><TableCell>{line.taxRate}%{line.reducedTaxRate ? '（軽減）' : ''}</TableCell><TableCell>{yen(line.amount)}</TableCell></TableRow>)}
     </TableBody></Table></TableContainer>
-    {showCandidateCosts && preview.lines.map(line => {
+    {(showCandidateCosts || purchasePlanning) && preview.lines.map(line => {
       const price = s.prices.find(price => price.rfqItemId === line.rfqItemId)
-      return price?.purchaseCandidates && <Box key={line.rfqItemId}><Typography variant="subtitle2" sx={{ mb: 1 }}>明細{line.lineNo} {line.partNumber} の購入予定候補</Typography><CandidateCosts price={price} quantity={line.quantity} unit={line.unit} /></Box>
+      const rfqItem = purchasePlanning?.itemsById.get(line.rfqItemId)
+      const purchaseItem = rfqItem && !rfqItem.archivedAt && rfqItem.status !== 'cancelled' ? rfqItem : undefined
+      const showCosts = showCandidateCosts && price?.purchaseCandidates
+      if (!showCosts && !purchaseItem) return null
+      return <Stack key={line.rfqItemId} spacing={1}>
+        <Typography variant="subtitle2">明細{line.lineNo} {line.partNumber} の購入予定候補</Typography>
+        {showCosts && price && <CandidateCosts price={price} quantity={line.quantity} unit={line.unit} />}
+        {purchasePlanning && purchaseItem && <RfqPurchasePlanControls rfqId={purchasePlanning.rfqId} item={purchaseItem} showAdditional />}
+      </Stack>
     })}
     <Typography fontWeight="bold">税抜小計：{yen(preview.subtotal)} ／ 消費税：{yen(preview.tax)} ／ 合計：{yen(preview.total)}</Typography>
     {s.note && <Typography sx={{ whiteSpace: 'pre-wrap' }}>備考：{s.note}</Typography>}
@@ -124,6 +137,8 @@ function Preview({ preview, memo, showCandidateCosts = false }: { preview: Quote
 type DisplayItem = SalesQuoteTranslationItem & { manufacturerName: string }
 type PurchaseUpdate = { item: DisplayItem; before: QuotePrice; after: QuotePrice }
 function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: string; items: DisplayItem[]; rfqItems: RfqItem[]; saved: SavedQuote | null; deliveryLocation: DeliveryLocationSelection }) {
+  const purchasePlanning = useContext(RfqPurchasePlanningContext)
+  const itemsById = useMemo(() => new Map(rfqItems.map(item => [item.id, item])), [rfqItems])
   const purchaseOptions = useMemo(() => getPurchaseAmountOptions(rfqItems), [rfqItems])
   const settingsForDraft = (quote: SavedQuote | null) => {
     const initial = defaults(items)
@@ -317,7 +332,10 @@ function Editor({ rfqId, items, rfqItems, saved, deliveryLocation }: { rfqId: st
     </Dialog>
     {saved && <>
       <Typography>freee取引先：{saved.partnerName ?? '未確認：名前で選択して保存し直してください'}</Typography>
-      <Typography component="h3" variant="subtitle1">保存済みの送信内容（版 {saved.revision}）</Typography><Preview preview={saved.preview} memo={saved.payload?.memo ?? saved.marker} showCandidateCosts={locked} />
+      <Typography component="h3" variant="subtitle1">保存済みの送信内容（版 {saved.revision}）</Typography>
+      {purchasePlanning?.enabled && purchasePlanning.error && <Alert severity="error">購入計画を読み込めませんでした。{purchasePlanning.error}</Alert>}
+      <Preview preview={saved.preview} memo={saved.payload?.memo ?? saved.marker} showCandidateCosts={locked || purchasePlanning?.enabled}
+        purchasePlanning={purchasePlanning?.enabled ? { rfqId, itemsById } : undefined} />
       {!locked && !busy && !stale && (!partner || dirty) && <Alert severity="info">{needsDescriptionResave ? '摘要の改行をスペースに変換します。入力中のプレビューを確認し、「販売見積を保存」で新しい版を作成してください。' : !partner ? 'freee取引先を選択して、販売見積を保存してください。' : '未保存の変更があります。「販売見積を保存」してから登録内容を確認してください。'}</Alert>}
       {!locked && hasLegacyMemo && <Alert severity={memoRefreshUnavailable ? 'warning' : 'info'}>{memoRefreshUnavailable ? '見積は保存済みです。案件リンク・案件番号への変更は接続先にまだ反映されていません。転記確認画面には、今回送る旧形式の社内メモを表示します。' : '社内メモは旧形式です。「販売見積を保存」で案件リンク・案件番号への更新を試せます。見積内容が保存済みなら、表示中の社内メモで転記確認へ進めます。'}</Alert>}
       {saved.status === 'draft' && <Alert severity="info">この版はIEPpurchase内に保存済みです。freeeへの反映は、確認画面で実行した後に完了します。</Alert>}

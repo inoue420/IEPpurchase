@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
 import { Alert, Box, Button, Checkbox, Chip, CircularProgress, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, FormControlLabel, Paper, Snackbar, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Typography } from '@mui/material'
 import { RfqItemDialog } from './RfqItemDialog'
 import { BulkTranslationDialog } from './BulkTranslationDialog'
@@ -11,8 +11,11 @@ import { selectPartNumberMatchedRakutenItems } from './rakutenCandidateSelection
 import { SupplierQuotePdfImportDialog } from './SupplierQuotePdfImportDialog'
 import { BulkRfqItemDialog } from './BulkRfqItemDialog'
 import { VisionOcrImportDialog } from './VisionOcrImportDialog'
+import { RfqPurchasePlanControls } from './RfqPurchasePlanControls'
+import { RfqPurchasePlanningContext } from './rfqPurchasePlanningContext'
 
 export function RfqItemsSection({ rfqId }: { rfqId: string }) {
+  const purchasePlanning = useContext(RfqPurchasePlanningContext)
   const [items, setItems] = useState<RfqItem[]>([])
   const [products, setProducts] = useState<RfqItemProduct[]>([])
   const [loading, setLoading] = useState(true)
@@ -84,12 +87,14 @@ export function RfqItemsSection({ rfqId }: { rfqId: string }) {
     <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} alignItems={{ sm: 'center' }} sx={{ mb: 2 }}><Button variant="outlined" disabled={loading || Boolean(loadError) || busy || !visible.some(item => !item.archivedAt && item.status !== 'cancelled' && item.marketplaceOfferEnabled)} onClick={() => void bulkRakutenSearch()}>{bulkProgress ?? '表示中のEC対象を楽天で検索'}</Button><Button variant="outlined" disabled={loading || Boolean(loadError) || busy || !items.some(item => !item.archivedAt && item.status !== 'cancelled' && item.partNumber.trim())} onClick={() => setPdfImportOpen(true)}>仕入先見積PDFを取り込む</Button><Typography variant="body2" color="text.secondary">EC対象は楽天を検索し、PDF取込はRFQ内の品番と一致した仕切単価を確認後に反映します。</Typography></Stack>
     {productError && <Alert severity="warning" action={<Button onClick={retryLoad}>再試行</Button>}>商品マスターを読み込めません。品目は手入力できます。</Alert>}
     {actionError && !confirming && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setActionError(null)}>{actionError}</Alert>}
+    {purchasePlanning?.enabled && purchasePlanning.error && <Alert severity="error" sx={{ mb: 2 }}>購入計画を読み込めませんでした。{purchasePlanning.error}</Alert>}
     {loadError ? <Alert severity="error" action={<Button onClick={retryLoad}>再試行</Button>}>{loadError}</Alert> : loading ? <CircularProgress /> : <TableContainer component={Paper}><Table sx={{ minWidth: 800 }}>
-      <TableHead><TableRow>{['No.', '品目説明 / 翻訳', 'メーカー / 品番 / 商品名', '数量', '対応先', '希望納期', '状態', '操作'].map(label => <TableCell key={label}>{label}</TableCell>)}</TableRow></TableHead>
-      <TableBody>{visible.length === 0 ? <TableRow><TableCell colSpan={8} align="center">該当する品目はありません。</TableCell></TableRow> : visible.map(item => <TableRow key={item.id}>
+      <TableHead><TableRow>{['No.', '品目説明 / 翻訳', 'メーカー / 品番 / 商品名', '数量', '対応先', '希望納期', '状態', ...(purchasePlanning?.enabled ? ['購入先'] : []), '操作'].map(label => <TableCell key={label}>{label}</TableCell>)}</TableRow></TableHead>
+      <TableBody>{visible.length === 0 ? <TableRow><TableCell colSpan={purchasePlanning?.enabled ? 9 : 8} align="center">該当する品目はありません。</TableCell></TableRow> : visible.map(item => <TableRow key={item.id}>
         <TableCell>{item.lineNo}</TableCell><TableCell sx={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{item.originalDescription}{item.translatedDescription && <Typography color="text.secondary">{item.translatedDescription}</Typography>}</TableCell>
         <TableCell>{[item.manufacturerName, item.partNumber, item.productName].filter(Boolean).join(' / ') || '—'}</TableCell><TableCell>{item.quantity} {item.unit}</TableCell><TableCell><Stack spacing={0}><FormControlLabel sx={{ m: 0 }} control={<Checkbox size="small" checked={item.supplierQuoteRequestEnabled} disabled={busy || Boolean(item.archivedAt) || updatingTargetId === item.id || !item.marketplaceOfferEnabled} onChange={event => void updateSourcingTargets(item, event.target.checked, item.marketplaceOfferEnabled)} />} label="仕入先見積" /><FormControlLabel sx={{ m: 0 }} control={<Checkbox size="small" checked={item.marketplaceOfferEnabled} disabled={busy || Boolean(item.archivedAt) || updatingTargetId === item.id || !item.supplierQuoteRequestEnabled} onChange={event => void updateSourcingTargets(item, item.supplierQuoteRequestEnabled, event.target.checked)} />} label="EC検索" /></Stack></TableCell><TableCell>{item.requestedDeliveryDate?.toDate().toLocaleDateString('ja-JP') ?? '—'}</TableCell>
         <TableCell><Chip size="small" label={item.archivedAt ? '削除済み' : rfqItemStatusLabels[item.status] ?? item.status} /></TableCell>
+        {purchasePlanning?.enabled && <TableCell sx={{ minWidth: 155 }}><RfqPurchasePlanControls rfqId={rfqId} item={item} disabled={busy} /></TableCell>}
         <TableCell><Button disabled={busy || Boolean(item.archivedAt)} onClick={() => setEditing(item)}>編集</Button><Button disabled={busy} color={item.archivedAt ? 'success' : 'warning'} onClick={() => { setActionError(null); setConfirming(item) }}>{item.archivedAt ? '復元' : '削除'}</Button></TableCell>
       </TableRow>)}</TableBody>
     </Table></TableContainer>}

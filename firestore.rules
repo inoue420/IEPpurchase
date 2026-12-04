@@ -221,6 +221,46 @@ service cloud.firestore {
             && (request.resource.data.archivedAt == null || request.resource.data.archivedAt == request.time)));
       allow delete: if false;
     }
+    match /rfqs/{rfqId}/purchasePlans/{itemId} {
+      function canPlanPurchase() {
+        let item = get(/databases/$(database)/documents/rfqs/$(rfqId)/items/$(itemId)).data;
+        let exported = get(/databases/$(database)/documents/salesQuotes/$(rfqId)/freeeExports/current).data;
+        return item.archivedAt == null && item.status != 'cancelled'
+          && get(/databases/$(database)/documents/rfqs/$(rfqId)).data.status != 'cancelled'
+          && (exported.status == 'sent' || exported.get('lastSentRevision', 0) > 0);
+      }
+      function validPlanCandidate(candidate) {
+        return candidate is map
+          && candidate.keys().hasAll(['storeProductName', 'url', 'price'])
+          && candidate.keys().hasOnly(['storeProductName', 'url', 'price', 'shippingFee', 'comment'])
+          && candidate.storeProductName is string && candidate.storeProductName.size() > 0 && candidate.storeProductName.size() <= 500
+          && candidate.url is string && candidate.url.size() <= 2000 && candidate.url.matches('(?i)https?://.+')
+          && candidate.price is int && candidate.price >= 0 && candidate.price <= 1000000000
+          && (!candidate.keys().hasAny(['shippingFee']) || (candidate.shippingFee is int && candidate.shippingFee >= 0 && candidate.shippingFee <= 1000000000))
+          && (!candidate.keys().hasAny(['comment']) || (candidate.comment is string && candidate.comment.size() <= 500));
+      }
+      function validPlan(d) {
+        return d.keys().hasAll(['additionalCandidates', 'selectedCandidate', 'updatedAt'])
+          && d.keys().hasOnly(['additionalCandidates', 'selectedCandidate', 'updatedAt'])
+          && d.additionalCandidates is list && d.additionalCandidates.size() <= 10
+          && (d.selectedCandidate == null || validPlanCandidate(d.selectedCandidate))
+          && d.updatedAt == request.time;
+      }
+      function addsCandidate(previous, next) {
+        return next.size() == previous.size() + 1
+          && next == previous.concat([next[previous.size()]])
+          && validPlanCandidate(next[previous.size()]);
+      }
+      allow get, list: if isSignedIn();
+      allow create: if isSignedIn() && canPlanPurchase() && validPlan(request.resource.data)
+        && ((request.resource.data.additionalCandidates.size() == 0 && request.resource.data.selectedCandidate != null)
+          || (request.resource.data.selectedCandidate == null && addsCandidate([], request.resource.data.additionalCandidates)));
+      allow update: if isSignedIn() && canPlanPurchase() && validPlan(request.resource.data)
+        && (request.resource.data.additionalCandidates == resource.data.additionalCandidates
+          || (request.resource.data.selectedCandidate == resource.data.selectedCandidate
+            && addsCandidate(resource.data.additionalCandidates, request.resource.data.additionalCandidates)));
+      allow delete: if false;
+    }
     match /salesQuotes/{rfqId} {
       // Prices, immutable saved revisions and external results are server-owned.
       match /freeeExports/{exportId} {

@@ -1,6 +1,7 @@
 import { useRef, useState, type FormEvent } from 'react'
-import { Alert, Autocomplete, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, FormControlLabel, FormGroup, Link, MenuItem, Stack, TextField, Typography } from '@mui/material'
-import { createRfqItem, updateRfqItem, type EcPurchaseCandidate, type RfqItem, type RfqItemInput, type RfqItemProduct } from './rfqItemRepository'
+import { Alert, Autocomplete, Box, Button, Checkbox, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, FormControlLabel, FormGroup, MenuItem, Stack, TextField, Typography } from '@mui/material'
+import { createRfqItem, updateRfqItem, type RfqItem, type RfqItemInput, type RfqItemProduct } from './rfqItemRepository'
+import { EcPurchaseCandidateFields, type EcPurchaseCandidateFieldsValue } from './EcPurchaseCandidateFields'
 import { RFQ_ITEM_STATUSES, localDateInput, rfqItemSchema, rfqItemStatusLabels, rfqItemStatusAfterRakutenSearch } from './rfqItemSchema'
 import { rfqError } from './rfqError'
 import { RakutenSearchDialog, type RakutenSearchItem } from '../marketplaceOffers/RakutenSearchDialog'
@@ -8,7 +9,7 @@ import { searchRakutenItems } from '../marketplaceOffers/rakutenSearch'
 import { selectPartNumberMatchedRakutenItems } from './rakutenCandidateSelection'
 
 const emptyInput: RfqItemInput = { originalDescription: '', translatedDescription: '', productId: '', manufacturerId: '', manufacturerName: '', partNumber: '', productName: '', quantity: 1, supplierResponseUnitPrice: null, unit: '個', supplierQuoteRequestEnabled: true, marketplaceOfferEnabled: true, ecPurchaseCandidates: [], requestedDeliveryDate: '', status: 'pending', note: '' }
-type EcPurchaseCandidateDraft = Omit<EcPurchaseCandidate, 'price' | 'shippingFee' | 'comment'> & { price: string; shippingFee: string; comment: string }
+type EcPurchaseCandidateDraft = EcPurchaseCandidateFieldsValue & { purchasePlanned: boolean }
 const emptyCandidate = (): EcPurchaseCandidateDraft => ({ storeProductName: '', url: '', price: '', shippingFee: '', comment: '', purchasePlanned: false })
 const hasCandidateInput = (candidate: EcPurchaseCandidateDraft) =>
   Boolean(candidate.storeProductName || candidate.url || candidate.price || candidate.shippingFee || candidate.comment || candidate.purchasePlanned)
@@ -141,16 +142,7 @@ export function RfqItemDialog({ rfqId, item, products, onClose, onSaved }: { rfq
                     if (event.target.checked) setInput(current => ({ ...current, status: 'quoted' }))
                   }} />} label="購入予定候補" />
               </Stack>
-              <Stack spacing={1} sx={{ mt: 1 }}>
-                <TextField label="ストア掲載商品名" value={candidate.storeProductName} disabled={busy} slotProps={{ htmlInput: { maxLength: 500 } }} onChange={event => changeCandidate(index, { storeProductName: event.target.value })} />
-                <TextField label="URL" type="url" value={candidate.url} disabled={busy} slotProps={{ htmlInput: { maxLength: 2000 } }} onChange={event => changeCandidate(index, { url: event.target.value })} />
-                {/^https?:\/\/.+/i.test(candidate.url) && <Link href={candidate.url} target="_blank" rel="noopener noreferrer">商品ページを開く</Link>}
-                <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
-                  <TextField label="価格（円／単位）" fullWidth type="number" value={candidate.price} disabled={busy} slotProps={{ htmlInput: { min: 0, max: 1_000_000_000, step: 1 } }} onChange={event => changeCandidate(index, { price: event.target.value })} />
-                  <TextField label="送料（円／単位）" fullWidth type="number" value={candidate.shippingFee} disabled={busy} slotProps={{ htmlInput: { min: 0, max: 1_000_000_000, step: 1 } }} onChange={event => changeCandidate(index, { shippingFee: event.target.value })} />
-                </Stack>
-                <TextField label="コメント" multiline minRows={2} value={candidate.comment} disabled={busy} slotProps={{ htmlInput: { maxLength: 500 } }} onChange={event => changeCandidate(index, { comment: event.target.value })} />
-              </Stack>
+              <EcPurchaseCandidateFields value={candidate} disabled={busy} onChange={change => changeCandidate(index, change)} />
             </Box>
           )}</Stack>
         </Box>

@@ -1,10 +1,11 @@
-import { useContext, useId, useRef, useState, type FormEvent } from 'react'
+import { useContext, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Alert, Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Link, MenuItem, Stack, TextField, Typography } from '@mui/material'
 import { RfqPurchasePlanningContext } from './rfqPurchasePlanningContext'
 import { EcPurchaseCandidateFields, type EcPurchaseCandidateFieldsValue } from './EcPurchaseCandidateFields'
 import { changeRfqPurchasePlan, currentPurchasePlanOptions, MAX_ADDITIONAL_PURCHASE_CANDIDATES, purchasePlanCandidateKey, purchasePlanCandidateSchema, purchasePlanOptions, type PurchasePlanCandidate } from './rfqPurchasePlanRepository'
 import type { RfqItem } from './rfqItemRepository'
 import { rfqError } from './rfqError'
+import { PurchaseCandidateCard, PurchaseCandidateGrid, type CandidateSelection } from './PurchaseCandidateCard'
 
 const emptyCandidate: EcPurchaseCandidateFieldsValue = { storeProductName: '', url: '', price: '', shippingFee: '', comment: '' }
 const yen = (amount: number) => `${amount.toLocaleString('ja-JP')}円`
@@ -12,8 +13,9 @@ const candidateCost = (candidate: PurchasePlanCandidate) =>
   `単価 ${yen(candidate.price)} ／ 送料 ${candidate.shippingFee === undefined ? '未入力' : yen(candidate.shippingFee)}`
 const quoteMatchLabels = { included: '見積に使用済み', 'same-url': '見積と同じURL・内容違い', none: '' }
 
-export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, disabled = false }: {
+export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, disabled = false, renderQuoteCandidates }: {
   rfqId: string; item: RfqItem; showAdditional?: boolean; disabled?: boolean
+  renderQuoteCandidates?: (selection?: CandidateSelection) => ReactNode
 }) {
   const planning = useContext(RfqPurchasePlanningContext)
   const [dialog, setDialog] = useState<'append' | 'select' | null>(null)
@@ -25,7 +27,7 @@ export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, d
   const [error, setError] = useState('')
   const submitting = useRef(false)
   const titleId = useId()
-  if (!planning?.enabled || item.archivedAt || item.status === 'cancelled') return null
+  if (!planning?.enabled || item.archivedAt || item.status === 'cancelled') return renderQuoteCandidates?.()
 
   const plan = planning.plans.get(item.id)
   const added = plan?.additionalCandidates ?? []
@@ -50,6 +52,11 @@ export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, d
     setDialog(action)
   }
 
+  function closeDialog() {
+    setDialog(null)
+    setError('')
+  }
+
   function copyItemCandidate(key: string) {
     const candidate = itemOptions?.get(key)?.candidate
     setSourceKey(key)
@@ -63,7 +70,23 @@ export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, d
     } : emptyCandidate)
   }
 
-  async function save(event: FormEvent<HTMLFormElement>) {
+  async function persist(change: Parameters<typeof changeRfqPurchasePlan>[2]) {
+    if (!ready || submitting.current) return
+    submitting.current = true
+    setBusy(true)
+    setError('')
+    try {
+      await changeRfqPurchasePlan(rfqId, item.id, change)
+      setDialog(null)
+    } catch (cause) {
+      setError(cause instanceof Error && cause.name === 'Error' ? cause.message : rfqError(cause))
+    } finally {
+      submitting.current = false
+      setBusy(false)
+    }
+  }
+
+  function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!ready || submitting.current) return
     const { shippingFee, comment, ...required } = draft
@@ -74,40 +97,39 @@ export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, d
     }) : null
     if (parsed && !parsed.success) { setError(parsed.error.issues[0].message); return }
     if (!parsed && selection && !currentChoice) { setError('候補が変更されています。購入先を選び直してください。'); return }
-    submitting.current = true
-    setBusy(true)
-    setError('')
-    try {
-      await changeRfqPurchasePlan(rfqId, item.id, parsed
-        ? { action: 'append', candidate: parsed.data }
-        : { action: 'select', candidate: currentChoice ?? null, expectedSelection })
-      setDialog(null)
-    } catch (cause) {
-      setError(rfqError(cause))
-    } finally {
-      submitting.current = false
-      setBusy(false)
+    void persist(parsed
+      ? { action: 'append', candidate: parsed.data }
+      : { action: 'select', candidate: currentChoice ?? null, expectedSelection })
+  }
+
+  const cardSelection: CandidateSelection = candidate => {
+    const key = purchasePlanCandidateKey(candidate)
+    return {
+      checked: key === selectedKey,
+      disabled: !ready || busy || !options.has(key),
+      onChange: checked => void persist({ action: 'select', candidate: checked ? candidate : null, expectedSelection: selected }),
     }
   }
 
-  return <Stack spacing={0.5}>
-    {showAdditional && added.length > 0 && <Stack spacing={0.5} sx={{ mt: 0.5 }}>
+  return <Stack spacing={1}>
+    {renderQuoteCandidates?.(cardSelection)}
+    {showAdditional && added.length > 0 && <Stack spacing={1}>
       <Typography variant="subtitle2">転記後に追加した候補</Typography>
-      {added.map(candidate => <Box key={purchasePlanCandidateKey(candidate)} sx={{ overflowWrap: 'anywhere' }}>
-        <Link href={candidate.url} target="_blank" rel="noopener noreferrer">{candidate.storeProductName}</Link>
-        <Typography variant="body2">{candidateCost(candidate)}</Typography>
-        {candidate.comment && <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>{candidate.comment}</Typography>}
-      </Box>)}
+      <PurchaseCandidateGrid>{added.map(candidate =>
+        <PurchaseCandidateCard key={purchasePlanCandidateKey(candidate)} candidate={candidate} selection={cardSelection}>
+          <Typography variant="body2">送料 {candidate.shippingFee === undefined ? '未入力' : yen(candidate.shippingFee)}</Typography>
+        </PurchaseCandidateCard>)}</PurchaseCandidateGrid>
     </Stack>}
+    {!dialog && error && <Alert severity="error">{error}</Alert>}
     <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>購入先 {selected?.storeProductName || '未選択'}</Typography>
     {showAdditional && selected && <Typography variant="body2">{candidateCost(selected)}</Typography>}
     <Stack direction="row" spacing={0.5} useFlexGap flexWrap="wrap">
-      {(showAdditional || options.size === 0) && <Button size="small" disabled={!ready || !canAdd} onClick={() => open('append')}>購入予定候補を追加</Button>}
-      <Button size="small" disabled={!ready || options.size === 0} onClick={() => open('select')}>購入先を選択</Button>
+      {(showAdditional || options.size === 0) && <Button size="small" disabled={!ready || busy || !canAdd} onClick={() => open('append')}>購入予定候補を追加</Button>}
+      <Button size="small" disabled={!ready || busy || options.size === 0} onClick={() => open('select')}>購入先を選択</Button>
     </Stack>
     {showAdditional && !canAdd && <Typography variant="caption">転記後の追加は1品目につき10件までです。</Typography>}
-    {dialog && <Dialog open fullWidth maxWidth="sm" onClose={busy ? undefined : () => setDialog(null)} aria-labelledby={titleId}>
-      <Box component="form" noValidate onSubmit={event => void save(event)}>
+    {dialog && <Dialog open fullWidth maxWidth="sm" onClose={busy ? undefined : closeDialog} aria-labelledby={titleId}>
+      <Box component="form" noValidate onSubmit={save}>
         <DialogTitle id={titleId}>{dialog === 'append' ? '購入予定候補を追加' : '購入先を選択'}</DialogTitle>
         <DialogContent>
           <Stack spacing={1.5} sx={{ pt: 1 }}>
@@ -141,7 +163,7 @@ export function RfqPurchasePlanControls({ rfqId, item, showAdditional = false, d
           </Stack>
         </DialogContent>
         <DialogActions>
-          <Button disabled={busy} onClick={() => setDialog(null)}>キャンセル</Button>
+          <Button disabled={busy} onClick={closeDialog}>キャンセル</Button>
           <Button type="submit" variant="contained" disabled={busy || !ready || (dialog === 'select' && (selection === selectedKey || (!!selection && !currentChoice)))}>
             {dialog === 'append' ? '候補を保存' : '購入先を保存'}
           </Button>

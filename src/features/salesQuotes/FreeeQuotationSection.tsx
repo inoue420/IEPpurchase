@@ -10,6 +10,7 @@ import { calculateQuoteUnitPrice, freeeDescription, getQuotePurchaseCosts, hasUn
 import type { SalesQuoteTranslationItem } from './salesQuoteTranslationRepository'
 import type { RfqItem } from '../rfqs/rfqItemRepository'
 import { RfqPurchasePlanControls } from '../rfqs/RfqPurchasePlanControls'
+import { PurchaseCandidateCard, PurchaseCandidateGrid, type CandidateSelection } from '../rfqs/PurchaseCandidateCard'
 import { RfqPurchasePlanningContext } from '../rfqs/rfqPurchasePlanningContext'
 import { FreeePartnerPicker, type SelectedFreeePartner } from './FreeePartnerPicker'
 import { subscribeRfq } from '../rfqs/rfqRepository'
@@ -59,8 +60,9 @@ function candidateAmountLabels(price: QuotePrice, quantity: number) {
     shippingLabel,
   }
 }
-function CandidateCosts({ price, quantity, unit, onQuantityChange }: {
+function CandidateCosts({ price, quantity, unit, onQuantityChange, selection }: {
   price: QuotePrice; quantity: number; unit: string; onQuantityChange?: (index: number, value: string) => void
+  selection?: CandidateSelection
 }) {
   const candidates = price.purchaseCandidates
   if (!candidates?.length) return null
@@ -71,17 +73,13 @@ function CandidateCosts({ price, quantity, unit, onQuantityChange }: {
     ? `購入数量の合計を見積数量（${quantity} ${unit}）に合わせてください。`
     : '購入数量は0以上、小数3桁以内で入力してください。'
   return <Stack spacing={1}>
-    <Box sx={{ display: 'grid', gap: 1, gridTemplateColumns: { xs: '1fr', md: 'repeat(auto-fit, minmax(220px, 1fr))' } }}>
+    <PurchaseCandidateGrid>
       {candidates.map((candidate, index) => {
         const entered = candidate.purchaseQuantity ?? ''
         const selected = legacy ? quantity : Number(entered)
         const valid = legacy || purchaseQuantityMillis(entered) !== undefined
         const orderTotal = selected > 0 ? candidate.price * selected + (candidate.shippingFee ?? 0) * (weighted ? selected : 1) : 0
-        return <Stack key={index} spacing={0.5} sx={{ p: 1.5, border: 1, borderColor: 'divider', borderRadius: 1, overflowWrap: 'anywhere' }}>
-          <Typography fontWeight="medium">{/^https?:\/\/\S+$/i.test(candidate.url)
-            ? <Link href={candidate.url} target="_blank" rel="noopener noreferrer">{candidate.storeProductName}</Link>
-            : candidate.storeProductName}</Typography>
-          <Typography variant="body2">単価 {yen(candidate.price)}</Typography>
+        return <PurchaseCandidateCard key={index} candidate={candidate} selection={selection}>
           <Typography variant="body2">送料（{weighted ? '単位あたり' : '注文あたり'}）{candidate.shippingFee === undefined ? '未記載（0円で計算）' : yen(candidate.shippingFee)}</Typography>
           {onQuantityChange
             ? <TextField size="small" label={`購入数量（${unit}）`} value={legacy && candidates.length === 1 ? String(quantity) : entered} error={!valid}
@@ -89,10 +87,9 @@ function CandidateCosts({ price, quantity, unit, onQuantityChange }: {
               slotProps={{ htmlInput: { inputMode: 'decimal', maxLength: 12, 'aria-label': `候補${index + 1}の購入数量（${unit}）` } }} />
             : <Typography variant="body2">{legacy ? '試算数量' : '購入数量'} {selected} {unit}</Typography>}
           <Typography variant="body2" fontWeight="medium">{legacy ? '試算額' : '購入額'} {valid ? yen(orderTotal) : '—'}</Typography>
-          {candidate.comment && <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>{candidate.comment}</Typography>}
-        </Stack>
+        </PurchaseCandidateCard>
       })}
-    </Box>
+    </PurchaseCandidateGrid>
     {costs && <Typography variant="body2" fontWeight="medium">
       {legacy
         ? `従来の平均原価 ${yen(Number(costs.merchandiseMillis + costs.shippingMillis) / (1000 * candidates.length))}`
@@ -123,10 +120,14 @@ function Preview({ preview, memo, showCandidateCosts = false, purchasePlanning }
       const purchaseItem = rfqItem && !rfqItem.archivedAt && rfqItem.status !== 'cancelled' ? rfqItem : undefined
       const showCosts = showCandidateCosts && price?.purchaseCandidates
       if (!showCosts && !purchaseItem) return null
+      const renderCosts = (selection?: CandidateSelection) => showCosts && price
+        ? <CandidateCosts price={price} quantity={line.quantity} unit={line.unit} selection={selection} />
+        : null
       return <Stack key={line.rfqItemId} spacing={1}>
         <Typography variant="subtitle2">明細{line.lineNo} {line.partNumber} の購入予定候補</Typography>
-        {showCosts && price && <CandidateCosts price={price} quantity={line.quantity} unit={line.unit} />}
-        {purchasePlanning && purchaseItem && <RfqPurchasePlanControls rfqId={purchasePlanning.rfqId} item={purchaseItem} showAdditional />}
+        {purchasePlanning && purchaseItem
+          ? <RfqPurchasePlanControls rfqId={purchasePlanning.rfqId} item={purchaseItem} showAdditional renderQuoteCandidates={renderCosts} />
+          : renderCosts()}
       </Stack>
     })}
     <Typography fontWeight="bold">税抜小計：{yen(preview.subtotal)} ／ 消費税：{yen(preview.tax)} ／ 合計：{yen(preview.total)}</Typography>

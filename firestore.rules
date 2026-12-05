@@ -241,23 +241,40 @@ service cloud.firestore {
       }
       function validPlan(d) {
         return d.keys().hasAll(['additionalCandidates', 'selectedCandidate', 'updatedAt'])
-          && d.keys().hasOnly(['additionalCandidates', 'selectedCandidate', 'updatedAt'])
+          && d.keys().hasOnly(['additionalCandidates', 'selectedCandidate', 'selectedCandidates', 'updatedAt'])
           && d.additionalCandidates is list && d.additionalCandidates.size() <= 10
           && (d.selectedCandidate == null || validPlanCandidate(d.selectedCandidate))
+          && (!d.keys().hasAny(['selectedCandidates'])
+            || (d.selectedCandidates is list
+              && d.selectedCandidate == (d.selectedCandidates.size() == 0 ? null : d.selectedCandidates[0])))
           && d.updatedAt == request.time;
+      }
+      function selectedCandidates(d) {
+        return d.get('selectedCandidates', d.selectedCandidate == null ? [] : [d.selectedCandidate]);
       }
       function addsCandidate(previous, next) {
         return next.size() == previous.size() + 1
           && next == previous.concat([next[previous.size()]])
           && validPlanCandidate(next[previous.size()]);
       }
+      function changesOneSelection(previous, next) {
+        return (addsCandidate(previous, next) && !previous.hasAny([next[previous.size()]]))
+          || (next.size() == previous.size() - 1 && next == previous.removeAll(previous.removeAll(next)));
+      }
+      function validSelectionUpdate(previous, next) {
+        return next.keys().hasAny(['selectedCandidates'])
+          ? (selectedCandidates(previous) == selectedCandidates(next)
+            || changesOneSelection(selectedCandidates(previous), selectedCandidates(next)))
+          : !previous.keys().hasAny(['selectedCandidates']);
+      }
       allow get, list: if isSignedIn();
       allow create: if isSignedIn() && canPlanPurchase() && validPlan(request.resource.data)
-        && ((request.resource.data.additionalCandidates.size() == 0 && request.resource.data.selectedCandidate != null)
-          || (request.resource.data.selectedCandidate == null && addsCandidate([], request.resource.data.additionalCandidates)));
+        && ((request.resource.data.additionalCandidates.size() == 0 && addsCandidate([], selectedCandidates(request.resource.data)))
+          || (selectedCandidates(request.resource.data).size() == 0 && addsCandidate([], request.resource.data.additionalCandidates)));
       allow update: if isSignedIn() && canPlanPurchase() && validPlan(request.resource.data)
+        && validSelectionUpdate(resource.data, request.resource.data)
         && (request.resource.data.additionalCandidates == resource.data.additionalCandidates
-          || (request.resource.data.selectedCandidate == resource.data.selectedCandidate
+          || (selectedCandidates(resource.data) == selectedCandidates(request.resource.data)
             && addsCandidate(resource.data.additionalCandidates, request.resource.data.additionalCandidates)));
       allow delete: if false;
     }

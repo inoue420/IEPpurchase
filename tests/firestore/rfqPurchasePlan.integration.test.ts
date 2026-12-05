@@ -21,8 +21,8 @@ const itemPath = 'rfqs/rfq/items/item'
 const planPath = 'rfqs/rfq/purchasePlans/item'
 const db = () => env.authenticatedContext('buyer').firestore()
 const append = (candidate: PurchasePlanCandidate = better, itemId = 'item') => changeRfqPurchasePlan('rfq', itemId, { action: 'append', candidate })
-const select = (candidate: PurchasePlanCandidate | null, expectedSelection: PurchasePlanCandidate | null = null) =>
-  changeRfqPurchasePlan('rfq', 'item', { action: 'select', candidate, expectedSelection })
+const select = (candidate: PurchasePlanCandidate, checked = true) =>
+  changeRfqPurchasePlan('rfq', 'item', { action: 'select', candidate, checked })
 
 beforeAll(async () => {
   const address = process.env.FIRESTORE_EMULATOR_HOST
@@ -48,28 +48,56 @@ beforeEach(async () => {
 afterAll(async () => env?.cleanup())
 
 describe('freee転記後の購入計画', () => {
-  it('EC候補が10件ある品目にも追加・選択・選択解除でき、元の見積保存版と品目の候補を維持する', async () => {
+  it('EC候補が10件ある品目にも候補を追加し、複数選択と個別解除ができる', async () => {
     await append()
     await append()
     expect((await getDoc(doc(db(), planPath))).data()).toMatchObject({ additionalCandidates: [better], selectedCandidate: null })
     await select(better)
-    await select(quoted, better)
-    expect((await getDoc(doc(db(), planPath))).data()).toMatchObject({ additionalCandidates: [better], selectedCandidate: quoted })
-    await select(null, quoted)
-    expect((await getDoc(doc(db(), planPath))).data()?.selectedCandidate).toBeNull()
+    await select(quoted)
+    await select(quoted)
+    expect((await getDoc(doc(db(), planPath))).data()).toMatchObject({ additionalCandidates: [better], selectedCandidates: [better, quoted] })
+    await select(better, false)
+    expect((await getDoc(doc(db(), planPath))).data()).toMatchObject({ selectedCandidate: quoted, selectedCandidates: [quoted] })
+    await select(quoted, false)
+    expect((await getDoc(doc(db(), planPath))).data()).toMatchObject({ selectedCandidate: null, selectedCandidates: [] })
     expect((await getDoc(doc(db(), itemPath))).data()?.ecPurchaseCandidates).toEqual(existing)
     expect((await getDoc(doc(db(), quotePath))).data()).toEqual(exported)
     expect((await getDoc(doc(db(), revisionPath))).data()).toEqual(snapshot)
   })
 
-  it('改訂中も前回転記した候補を選択でき、別の利用者が変更した購入先は古い画面から上書きしない', async () => {
+  it('改訂中も前回転記した候補を選択でき、同時に別の候補を選択しても両方保存する', async () => {
     await env.withSecurityRulesDisabled(context => setDoc(doc(context.firestore(), quotePath), { status: 'draft', revision: 3, lastSentRevision: 2 }))
-    await select(quoted)
     const other = purchasePlanCandidateSchema.parse(existing[0])
-    await expect(select(other)).rejects.toThrow('他の画面で変更')
-    await select(other, quoted)
-    await expect(select(better, other)).rejects.toThrow('候補が変更')
-    expect((await getDoc(doc(db(), planPath))).data()?.selectedCandidate).toEqual(other)
+    await Promise.all([select(quoted), select(other)])
+    await expect(select(better)).rejects.toThrow('候補が変更')
+    const selected = (await getDoc(doc(db(), planPath))).data()?.selectedCandidates
+    expect(selected).toHaveLength(2)
+    expect(selected).toEqual(expect.arrayContaining([quoted, other]))
+  })
+
+  it('旧形式で保存した購入先を引き継ぎ、旧画面で複数選択を上書きできない', async () => {
+    const ref = doc(db(), planPath)
+    await setDoc(ref, { additionalCandidates: [], selectedCandidate: quoted, updatedAt: serverTimestamp() })
+    await append()
+    expect((await getDoc(ref)).data()?.selectedCandidate).toEqual(quoted)
+    await select(better)
+    expect((await getDoc(ref)).data()?.selectedCandidates).toEqual([quoted, better])
+    await assertFails(setDoc(ref, { additionalCandidates: [better], selectedCandidate: null, updatedAt: serverTimestamp() }))
+    await append({ ...better, price: 75 })
+    expect((await getDoc(ref)).data()?.selectedCandidates).toEqual([quoted, better])
+  })
+
+  it('複数選択の直接書き込みでも重複、不正な候補、既存選択の差し替えを拒否する', async () => {
+    await select(quoted)
+    const ref = doc(db(), planPath)
+    const write = (selectedCandidates: PurchasePlanCandidate[]) => setDoc(ref, {
+      additionalCandidates: [], selectedCandidate: selectedCandidates[0] ?? null, selectedCandidates, updatedAt: serverTimestamp(),
+    })
+    await assertFails(write([quoted, quoted]))
+    await assertFails(write([quoted, { ...better, price: -1 }]))
+    await assertFails(write([better, quoted]))
+    await assertFails(write([better]))
+    expect((await getDoc(ref)).data()?.selectedCandidates).toEqual([quoted])
   })
 
   it('同じURLで価格が異なる候補を比較でき、同時追加で候補を失わない', async () => {

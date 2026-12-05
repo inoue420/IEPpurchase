@@ -8,7 +8,7 @@ import { ecPurchaseCandidateSchema } from './rfqItemSchema'
 export type PurchasePlanCandidate = Omit<EcPurchaseCandidate, 'purchasePlanned'>
 export interface RfqPurchasePlan {
   additionalCandidates: PurchasePlanCandidate[]
-  selectedCandidate: PurchasePlanCandidate | null
+  selectedCandidates: PurchasePlanCandidate[]
 }
 
 export const MAX_ADDITIONAL_PURCHASE_CANDIDATES = 10
@@ -36,11 +36,16 @@ function readCandidates(value: unknown): PurchasePlanCandidate[] {
 
 function readPlan(data?: Record<string, unknown>): RfqPurchasePlan {
   const selected = purchasePlanCandidateSchema.safeParse(data?.selectedCandidate)
-  return { additionalCandidates: readCandidates(data?.additionalCandidates), selectedCandidate: selected.success ? selected.data : null }
+  return {
+    additionalCandidates: readCandidates(data?.additionalCandidates),
+    selectedCandidates: Array.isArray(data?.selectedCandidates)
+      ? readCandidates(data.selectedCandidates)
+      : selected.success ? [selected.data] : [],
+  }
 }
 
-export function purchasePlanCandidateKey(candidate: PurchasePlanCandidate | null): string {
-  return candidate ? JSON.stringify([candidate.storeProductName, candidate.url, candidate.price, candidate.shippingFee, candidate.comment]) : ''
+export function purchasePlanCandidateKey(candidate: PurchasePlanCandidate): string {
+  return JSON.stringify([candidate.storeProductName, candidate.url, candidate.price, candidate.shippingFee, candidate.comment])
 }
 
 export function currentPurchasePlanOptions(current: EcPurchaseCandidate[], saved: PurchasePlanCandidate[]) {
@@ -84,11 +89,11 @@ export function subscribeRfqPurchasePlans(rfqId: string, onChange: (plans: Map<s
 }
 
 type PlanChange = { action: 'append'; candidate: PurchasePlanCandidate } | {
-  action: 'select'; candidate: PurchasePlanCandidate | null; expectedSelection: PurchasePlanCandidate | null
+  action: 'select'; candidate: PurchasePlanCandidate; checked: boolean
 }
 
 export async function changeRfqPurchasePlan(rfqId: string, itemId: string, change: PlanChange): Promise<void> {
-  const candidate = change.candidate ? purchasePlanCandidateSchema.parse(change.candidate) : null
+  const candidate = purchasePlanCandidateSchema.parse(change.candidate)
   const ref = planRef(rfqId, itemId)
   await runTransaction(firestore, async transaction => {
     const [item, exported, plan] = await Promise.all([
@@ -101,25 +106,36 @@ export async function changeRfqPurchasePlan(rfqId: string, itemId: string, chang
     if (!revision) throw new Error('freeeへの見積転記後に購入計画を保存できます。')
     const current = readPlan(plan.data())
     const key = purchasePlanCandidateKey(candidate)
-    if (change.action === 'append' && candidate) {
+    if (change.action === 'append') {
       if (current.additionalCandidates.some(value => purchasePlanCandidateKey(value) === key)) return
       if (current.additionalCandidates.length >= MAX_ADDITIONAL_PURCHASE_CANDIDATES) throw new Error('転記後の購入候補は10件まで追加できます。')
-      current.additionalCandidates.push(candidate)
-    } else if (change.action === 'select') {
-      const selectedKey = purchasePlanCandidateKey(current.selectedCandidate)
-      if (key === selectedKey) return
-      if (selectedKey !== purchasePlanCandidateKey(change.expectedSelection)) throw new Error('購入先が他の画面で変更されました。購入先を選び直してください。')
-      if (candidate) {
-        const saved = await transaction.get(revisionRef(rfqId, revision))
-        const candidates = [
-          ...(savedQuoteCandidates(saved.data()).get(itemId) ?? []),
-          ...readCandidates(item.get('ecPurchaseCandidates')),
-          ...current.additionalCandidates,
-        ]
-        if (!candidates.some(value => purchasePlanCandidateKey(value) === key)) throw new Error('候補が変更されています。購入先を選び直してください。')
-      }
-      current.selectedCandidate = candidate
+      const update = { additionalCandidates: [...current.additionalCandidates, candidate], updatedAt: serverTimestamp() }
+      if (plan.exists()) transaction.update(ref, update)
+      else transaction.set(ref, { ...update, selectedCandidate: null })
+      return
     }
-    transaction.set(ref, { ...current, updatedAt: serverTimestamp() })
+
+    const selected = current.selectedCandidates
+    const alreadySelected = selected.some(value => purchasePlanCandidateKey(value) === key)
+    if (change.checked === alreadySelected) return
+    if (change.checked) {
+      const saved = await transaction.get(revisionRef(rfqId, revision))
+      const candidates = [
+        ...(savedQuoteCandidates(saved.data()).get(itemId) ?? []),
+        ...readCandidates(item.get('ecPurchaseCandidates')),
+        ...current.additionalCandidates,
+      ]
+      if (!candidates.some(value => purchasePlanCandidateKey(value) === key)) throw new Error('候補が変更されています。購入先を選び直してください。')
+    }
+    const selectedCandidates = change.checked
+      ? [...selected, candidate]
+      : selected.filter(value => purchasePlanCandidateKey(value) !== key)
+    transaction.set(ref, {
+      additionalCandidates: current.additionalCandidates,
+      selectedCandidates,
+      // Older clients can still display the first purchase destination.
+      selectedCandidate: selectedCandidates[0] ?? null,
+      updatedAt: serverTimestamp(),
+    })
   })
 }

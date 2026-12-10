@@ -13,6 +13,7 @@ import { BulkRfqItemDialog } from './BulkRfqItemDialog'
 import { VisionOcrImportDialog } from './VisionOcrImportDialog'
 import { RfqPurchasePlanControls } from './RfqPurchasePlanControls'
 import { RfqPurchasePlanningContext } from './rfqPurchasePlanningContext'
+import { codexPurchaseDraftHref } from './codexPurchaseDraft'
 
 export function RfqItemsSection({ rfqId }: { rfqId: string }) {
   const purchasePlanning = useContext(RfqPurchasePlanningContext)
@@ -40,6 +41,9 @@ export function RfqItemsSection({ rfqId }: { rfqId: string }) {
   useEffect(() => subscribeRfqItemProducts(next => { setProducts(next); setProductError(null) }, cause => setProductError(rfqError(cause))), [retry])
   const keyword = normalizeSearchText(search)
   const visible = items.filter(item => (showArchived || !item.archivedAt) && (!keyword || [item.originalDescription, item.translatedDescription, item.manufacturerName, item.partNumber, item.productName, item.note].some(value => includesSearchText(value, keyword))))
+  const plannedItemCount = purchasePlanning?.ready ? items.filter(item =>
+    !item.archivedAt && item.status !== 'cancelled' && purchasePlanning.plans.get(item.id)?.selectedCandidates.length,
+  ).length : 0
   async function archive() {
     if (!confirming || submitting.current) return
     submitting.current = true; setBusy(true); setActionError(null)
@@ -82,7 +86,18 @@ export function RfqItemsSection({ rfqId }: { rfqId: string }) {
   }
   const retryLoad = () => { setLoading(true); setRetry(value => value + 1) }
   return <Box sx={{ mt: 3 }}>
-    <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" spacing={1} sx={{ mb: 2 }}><Typography component="h2" variant="h5">品目</Typography><Stack direction="row" spacing={1}><Button variant="outlined" disabled={loading || Boolean(loadError) || busy} onClick={() => setVisionOcrOpen(true)}>画像・PDFをOCR取込</Button><Button variant="outlined" disabled={loading || Boolean(loadError) || busy} onClick={() => setBulkItemOpen(true)}>表からまとめて追加</Button><Button variant="contained" disabled={loading || Boolean(loadError)} onClick={() => setEditing(null)}>品目を追加</Button></Stack></Stack>
+    <Stack direction={{ xs: 'column', sm: 'row' }} justifyContent="space-between" spacing={1} sx={{ mb: 2 }}>
+      <Typography component="h2" variant="h5">品目</Typography>
+      <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap">
+        {!loading && !loadError && !busy && plannedItemCount > 0 && <Button component="a" variant="outlined"
+          href={codexPurchaseDraftHref(window.location.origin, rfqId)}>
+          Codexで一括購入指示を開く（{plannedItemCount}品目）
+        </Button>}
+        <Button variant="outlined" disabled={loading || Boolean(loadError) || busy} onClick={() => setVisionOcrOpen(true)}>画像・PDFをOCR取込</Button>
+        <Button variant="outlined" disabled={loading || Boolean(loadError) || busy} onClick={() => setBulkItemOpen(true)}>表からまとめて追加</Button>
+        <Button variant="contained" disabled={loading || Boolean(loadError)} onClick={() => setEditing(null)}>品目を追加</Button>
+      </Stack>
+    </Stack>
     <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} sx={{ mb: 2 }}><TextField label="品目を検索" type="search" name="rfqItemSearch" autoComplete="off" fullWidth value={search} onChange={event => setSearch(event.target.value)} /><Button onClick={() => setShowArchived(value => !value)} variant={showArchived ? 'contained' : 'outlined'}>{showArchived ? '削除済みを表示中' : '削除済みを表示'}</Button></Stack>
     <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} alignItems={{ sm: 'center' }} sx={{ mb: 2 }}><Button variant="outlined" disabled={loading || Boolean(loadError) || busy || !visible.some(item => !item.archivedAt && item.status !== 'cancelled' && item.marketplaceOfferEnabled)} onClick={() => void bulkRakutenSearch()}>{bulkProgress ?? '表示中のEC対象を楽天で検索'}</Button><Button variant="outlined" disabled={loading || Boolean(loadError) || busy || !items.some(item => !item.archivedAt && item.status !== 'cancelled' && item.partNumber.trim())} onClick={() => setPdfImportOpen(true)}>仕入先見積PDFを取り込む</Button><Typography variant="body2" color="text.secondary">EC対象は楽天を検索し、PDF取込はRFQ内の品番と一致した仕切単価を確認後に反映します。</Typography></Stack>
     {productError && <Alert severity="warning" action={<Button onClick={retryLoad}>再試行</Button>}>商品マスターを読み込めません。品目は手入力できます。</Alert>}

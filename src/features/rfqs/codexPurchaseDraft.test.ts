@@ -14,13 +14,13 @@ describe('codexPurchaseDraftHref', () => {
     expect(link.searchParams.get('prompt')).toContain('サイトごとにまとめてカートに入れ')
   })
 
-  it('directs Codex to add Rakuten items to the cart and stop before checkout', () => {
+  it('directs Codex to use the same cart workflow for all stores and stop before checkout', () => {
     const link = new URL(codexPurchaseDraftHref('https://ieppurchase.example', 'case'))
     const prompt = link.searchParams.get('prompt')
 
-    expect(prompt).toContain('楽天市場は事前許可を得ている前提で、ブラウザーからカート追加と内容確認まで')
-    expect(prompt).toContain('数量を入力し「買い物かごに入れる」を押してください')
-    expect(prompt).toContain('楽天市場以外で自動操作の許可を確認できないサイト')
+    expect(prompt).toContain('保存済みURLから対象の商品ページを開いてください。\n型番・規格・販売単位を照合し')
+    expect(prompt).toContain('一括追加に対応している場合はその機能を使ってください。結果が不明な追加は再試行しないでください。')
+    expect(prompt).toContain('カート画面で商品と数量を確認し、追加済み・手動追加が必要・確認待ちの商品を報告してください。')
     expect(prompt).toContain('注文手続き、既存カート商品の変更、IEPpurchaseの編集は行わない')
   })
 })
